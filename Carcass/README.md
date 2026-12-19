@@ -2,14 +2,14 @@
 
 This patch targets SkyCoop RebornV1 and The Long Dark 2.61. When a networked animal dies, the host leaves a carcass with a shared stock of resources. Players can select parts in a Russian-language harvest menu, spend time harvesting and receive the selected items in their inventory. A partially harvested carcass remains for the next player.
 
-The overlay in `dist/carcass/` contains five DLLs. All hosts and clients need the same build, with the original `Mods/` and `UserLibs/` paths preserved. The game, RebornV1, MelonLoader and their dependencies must already be installed. See the [playtester README](../README.md) for the `ux-v1.0.0-test.2` installer and manual overlay download. Back up saves, including the server world, and use a new world with trusted peers.
+The overlay in `dist/carcass/` contains five DLLs. All hosts and clients need the same build, with the original `Mods/` and `UserLibs/` paths preserved. The game, RebornV1, MelonLoader and their dependencies must already be installed. See the [playtester README](../README.md) for the `ux-v1.0.0-test.2.1` installer and manual overlay download. Back up saves, including the server world, and use a new world with trusted peers.
 
 ## Controls
 
-1. Approach the body within 2.9 m, aim the center of the screen at it and press **G** when prompted. Movement is locked during selection and harvesting.
+1. Approach the body within 2.9 m, aim the center of the screen at it and press **G** when prompted. The bitmap menu leaves the camera free. Stay still while harvesting.
 2. **↑ / ↓** select a resource, and **← / →** change the amount. Meat is selected in **0.25 kg** steps, or **1 kg** with **Shift** held. Other parts are selected one at a time. **Home / End** clear the selected row or select all of its remaining stock. Each row shows the selected amount and the shared stock remaining.
 3. **Enter** (or numpad Enter) starts harvesting. Hide and claw require a usable hunting knife, improvised knife, cougar claw knife, hatchet or improvised hatchet in the inventory. Other parts can be harvested by hand. The menu shows the time required beforehand.
-4. **Backspace** closes the menu or cancels harvesting before the completion request is sent. **Esc** also closes the menu and may trigger the normal game pause. The stock remains in the carcass when harvesting is cancelled. While the reward is pending, the client waits for the host's final response.
+4. **G** or **Backspace** closes the menu. Moving more than 15 cm cancels work before the completion request. Esc is handled by the game. Closing the menu cannot undo a submitted completion request.
 
 After server confirmation, meat is added in portions of up to 1 kg, including the final fractional portion. Weight and calories are set from the game prefab's food data. Other parts are added individually. Completion expends calories and applies wear to any tool used. The networked character uses the standard harvesting action signal, and world time advances normally.
 

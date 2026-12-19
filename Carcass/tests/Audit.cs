@@ -83,9 +83,25 @@ class Audit
         Wired(client,"PlayersManager","GetCurrentAction","Harvest::Activity");
         Wired(view,"Harvest","Install","Harmony::PatchAll");
         Wired(view,"Harvest","Update","Harvest::Frame");
-        Wired(view,"Harvest","Frame","BodyView::Create","ClientSession::Start","BodyView::ResolveLoot","ClientSession::Finish","Harvest::Send");
+        Wired(view,"Harvest","Frame","BodyView::Create","Work::.ctor","BodyView::ResolveLoot","ClientSession::Finish","Harvest::Send");
+        Wired(view,"Work",".ctor","ClientSession::Start");
         Wired(view,"Harvest","Send","Client::SendToHost");
-        Wired(view,"Harvest","Receive","ClientSession::Receive","Harvest::Reward","BodyView::Dispose");
+        Wired(view,"Harvest","Receive","ClientSession::Receive","Work::Grant","BodyView::Dispose");
+        Wired(view,"Work","Grant","Harvest::Reward");
+        Check(!Methods(view).Values.SelectMany(Calls).Any(r=>r.Name is "SetControlMode" or "set_m_ControlMode" or
+            "ReturnToNormalControlMode" or "ExitInspectGearMode" or "PushContext" or "PopContext"),"harvest took native input ownership");
+        var chatGuard=M(view,"HarvestReturn","Prefix").DeclaringType.CustomAttributes.Single(a=>a.AttributeType.Name=="HarmonyPatch");
+        Check(((TypeReference)chatGuard.ConstructorArguments[0].Value).Resolve().FullName=="SkyCoopClient.CanvasUI" &&
+            (string)chatGuard.ConstructorArguments[1].Value=="ToggleChat","chat guard target");
+        Wired(client,"CanvasUI","Update","Input::GetKey","CanvasUI::ToggleChat");
+        foreach(var type in new[]{"InputManager_ProcessInput","InputManager_GetPlayerMovement","InputManager_GetCameraMovementMouset"}) {
+            var method=M(client,type,type.EndsWith("ProcessInput")?"Prefix":"Postfix");
+            Check(method.Body.Instructions.Any(i=>i.OpCode==OpCodes.Ldsfld && i.Operand is FieldReference field &&
+                field.FullName=="System.Boolean SkyCoopClient.CanvasUI::m_ChatIsOpen"),"chat input gate "+type);
+            if(method.Name=="Postfix") Check(Calls(method).Any(r=>r.DeclaringType.Name=="Vector2" && r.Name=="get_zero"),"chat movement gate "+type);
+        }
+        var frameCalls=Calls(M(client,"ModMain","OnUpdate")).Select(r=>r.DeclaringType.Name+"::"+r.Name).ToList();
+        Check(frameCalls.IndexOf("Harvest::Update")==0 && frameCalls.IndexOf("CanvasUI::Update")>0,"chat/harvest polling order");
         Wired(view,"Harvest","Reward","Harvest::Give","GearItem::DegradeOnUse","Hunger::RemoveReserveCalories");
         Wired(view,"Harvest","Give","PlayerManager::InstantiateItemInPlayerInventory");
         Wired(view,"Harvest","GiveMeat","Harvest::Give","GearItem::set_WeightKG","FoodItem::set_m_CaloriesRemaining","FoodItem::set_m_CaloriesTotal");

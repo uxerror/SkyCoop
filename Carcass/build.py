@@ -20,7 +20,7 @@ def build():
     with tempfile.TemporaryDirectory(dir=B) as scratch:
         tmp=Path(scratch)
         sp.run([RT,patcher,MOD/CL,tmp/CL,"--reference"],check=True)
-        client = compile_cs('Carcass.Client',['src/Harvest.cs','src/BodyView.cs'],refs+[tmp/CL,MOD/SV,NET,shared],False)
+        client = compile_cs('Carcass.Client',['src/Harvest.cs','src/HarvestMenu.cs','src/BitmapCard.cs','src/BodyView.cs'],refs+[tmp/CL,MOD/SV,NET,shared],False)
         (tmp/CL).unlink()
         for name in [SV,CL]:
             sp.run([RT,patcher,MOD/name,tmp/name],check=True)

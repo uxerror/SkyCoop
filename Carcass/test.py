@@ -4,8 +4,8 @@ import sys
 import tempfile
 from toolchain import *
 
-def run(*args, expected=0, show=True):
-    result=sp.run(args,cwd=B,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=120)
+def run(*args, expected=0, show=True, env=None):
+    result=sp.run(args,cwd=B,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=120,env=env)
     if result.returncode!=expected:
         raise RuntimeError(f'{args} returned {result.returncode}\n{result.stdout}')
     if show:
@@ -26,6 +26,12 @@ def variants():
     visit(json.loads((H/'Sandbox').read_bytes()))
     assert len(names)==17,names
     return sorted(names)
+
+def harvest_client_tests():
+    client=compile_cs('HarvestDraw',['src/Harvest.cs','src/HarvestMenu.cs','src/BitmapCard.cs',
+        'tests/HarvestDraw.cs','tests/HarvestInput.cs','tests/HarvestEnvironment.cs'],[B/'Carcass.Shared.dll',NET])
+    for args in [('--input',),()]:
+        run(RT,client,*args,env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
 
 def suite(loopback):
     out=H/'dist/carcass'
@@ -52,6 +58,7 @@ def suite(loopback):
     run(RT,baseline)
     audit=compile_cs('Audit',['tests/Audit.cs'],[CECIL])
     run(RT,audit,G,out)
+    harvest_client_tests()
     catalog=json.loads((G/'tld_Data/StreamingAssets/aa/catalog.json').read_bytes())
     assets={Path(s).stem for s in catalog['m_InternalIds'] if s.endswith('.prefab')}
     core={'CORPSE_Deer','CORPSE_Doe','CORPSE_Wolf','CORPSE_Moose','GEAR_RabbitCarcass','GEAR_Gut',

@@ -11,9 +11,8 @@ using UnityEngine;
 
 namespace Carcass.ClientSide
 {
-    public static class Harvest
+    public static partial class Harvest
     {
-        static readonly string[] Labels={"Мясо, кг","Шкура","Кишки","Пух","Коготь"};
         static readonly string[] Tools={"GEAR_Knife","GEAR_KnifeImprovised","GEAR_CougarClawKnife","GEAR_Hatchet","GEAR_HatchetImprovised"};
         static readonly Dictionary<string,BodyView> Views=new();
         static readonly Dictionary<string,float> Retry=new();
@@ -22,9 +21,34 @@ namespace Carcass.ClientSide
         static string focus, opened, notice;
         static int row;
         static int[] take;
-        static GearItem blade;
-        static GearItem[] loot;
+        // A sent finish may already have debited the host. Its reply and inventory
+        // recipient outlive the card, including a timeout followed by a new selection.
+        sealed class Work
+        {
+            public readonly ClientSession State;
+            public readonly PlayerManager Player;
+            public readonly GearItem Blade;
+            public readonly GearItem[] Loot;
+            public readonly Message Request;
+            public Work(string scene,Body body,int[] amounts,PlayerManager player,GearItem blade,GearItem[] loot)
+            {
+                State=new ClientSession(scene);
+                State.Bodies.Add(body.Id,body);
+                Request=State.Start(body,amounts);
+                Player=player;
+                Blade=blade;
+                Loot=loot;
+            }
+            public void Grant(string prefab,int[] amounts) => Reward(this,amounts);
+        }
+        static Work work;
+        static readonly Dictionary<Guid,Work> submitted=new();
+        static Message Pending => work?.State.Pending;
         static PlayerManager owner;
+        static Vector3 origin;
+        const float Reach=2.9f, MovementTolerance=0.15f;
+        static int transitionFrame=-1, returnFrame=-1, tracesLeft=80;
+        static string nextFrameTrace;
         static float due, deadline, noticeEnd;
         static float Now => Time.realtimeSinceStartup;
         static void Say(string msg) { notice=msg; noticeEnd=Now+4; }
@@ -41,13 +65,32 @@ namespace Carcass.ClientSide
             if (m!=null && ModMain.Client?.m_HostEndPoint?.ConnectionState==ConnectionState.Connected)
                 ModMain.Client.SendToHost(m.Packet(Message.Request));
         }
-        static void Close()
+        static void Trace(string step,PlayerManager pm,Message request=null)
         {
-            var cancel=session?.Cancel();
-            opened=null; focus=null; take=null; blade=null; loot=null;
+            if(tracesLeft==0) return;
+            tracesLeft--;
             try {
-                if (owner && owner.GetControlMode()==PlayerControlMode.Locked) owner.SetControlMode(PlayerControlMode.Normal);
-            } finally { owner=null; Send(cancel); }
+                var context=InputManager.m_CurrentContext;
+                var gear=pm ? pm.m_Gear : null;
+                request??=work?.Request;
+                SkyCoop.Logger.Log(ConsoleColor.Gray,$"Carcass input {step} frame={Time.frameCount} body={request?.Id??opened??focus} action={request?.Action} "+
+                    $"mode={(pm?pm.GetControlMode().ToString():"-")} controller={pm && pm.IsCharacterControllerEnabled()} "+
+                    $"inspect={pm && pm.IsInspectModeActive()} gear={(gear?gear.name:"-")} context={(context?context.name:"-")} "+
+                    $"overlay={InterfaceManager.IsOverlayActiveImmediate()} cached={InterfaceManager.IsOverlayActiveCached()} "+
+                    $"paused={GameManager.m_IsPaused} suspended={GameManager.s_IsGameplaySuspended} chat={SkyCoopClient.CanvasUI.m_ChatIsOpen} console={uConsole.m_On} "+
+                    $"G={Press(KeyCode.G)} Esc={Press(KeyCode.Escape)} Enter={Press(KeyCode.Return)}");
+            } catch(Exception e) { Log(e); }
+        }
+        static void Close(string reason)
+        {
+            if(opened!=null) {
+                Trace("close/"+reason,owner);
+                transitionFrame=Time.frameCount;
+                nextFrameTrace="after-close";
+            }
+            var cancel=work!=null && !work.State.Finishing ? work.State.Cancel() : null;
+            opened=null; focus=null; take=null; owner=null; work=null;
+            Send(cancel);
         }
         static void ClearViews()
         {
@@ -57,8 +100,10 @@ namespace Carcass.ClientSide
         }
         public static void Reset()
         {
-            try { Close(); ClearViews(); } catch(Exception e) { Log(e); }
+            try { Close("reset"); ClearViews(); } catch(Exception e) { Log(e); }
+            submitted.Clear();
             session=null; notice=null;
+            try { ReleaseMenu(); } catch(Exception e) { Log(e); }
         }
         public static void Enter(string scene)
         {
@@ -71,50 +116,67 @@ namespace Carcass.ClientSide
             try {
                 var m=Message.Read(reader);
                 if(session==null || m==null || session.Scene!=m.Scene) return true;
-                var before=session.Pending;
-                if (m.Op=="reset") { Close(); ClearViews(); }
-                session.Receive(m,Send,Reward);
-                if (m.Op=="remove" && m.Id!=null) {
-                    if (opened==m.Id) Close();
-                    if (Views.Remove(m.Id,out var v)) v.Dispose();
-                    Retry.Remove(m.Id);
-                }
-                if (before!=null && m.Action==before.Action) {
-                    if (m.Op=="started" && before.Token==m.Token && m.Token!=Guid.Empty) {
-                        due=Now+before.Seconds+0.15f; deadline=due+12;
+                if (m.Op is "reset" or "body" or "remove") {
+                    if (m.Op=="reset") { Close("snapshot"); ClearViews(); }
+                    session.Receive(m,Send,null);
+                    if (m.Op=="remove" && m.Id!=null) {
+                        if (opened==m.Id) Close("removed");
+                        if (Views.Remove(m.Id,out var v)) v.Dispose();
+                        Retry.Remove(m.Id);
                     }
-                    if (m.Op=="denied") { Close(); Say("Разделка недоступна. Проверьте остаток и расстояние."); }
+                    return true;
                 }
-            } catch(Exception e) { Log(e); Close(); }
+                // Use the existing protocol validator even for late replies. A
+                // stale "started" for a cancelled request releases its own lease.
+                var job=submitted.GetValueOrDefault(m.Action) ?? work;
+                if(job==null) { session.Receive(m,Send,null); return true; }
+                var state=job.State;
+                var before=state.Pending;
+                bool matching=before!=null && m.Action==before.Action && m.Id==before.Id;
+                bool awaitingStart=matching && before.Token==Guid.Empty;
+                try { state.Receive(m,Send,job.Grant); }
+                finally {
+                    if(matching && state.Pending==null) {
+                        submitted.Remove(m.Action);
+                        if(work==job) Close(m.Op);
+                    }
+                }
+                if(awaitingStart && before.Token!=Guid.Empty) {
+                    due=Now+before.Seconds+0.15f; deadline=due+12;
+                    Trace("started",owner);
+                }
+                if(matching && m.Op=="denied") Say("Разделка недоступна. Проверьте остаток и расстояние.");
+            } catch(Exception e) { Log(e); }
             return true;
         }
-        static void Reward(string prefab,int[] amounts)
+        static void Reward(Work job,int[] amounts)
         {
-            // ClientSession has consumed the one matching token before entering game code.
-            try {
-                if (!owner || loot==null || opened==null || !Playable() || !Eligible(owner,true)) return;
-                if (Species.NeedsBlade(amounts) && (!blade || !blade.m_InPlayerInventory || blade.IsWornOut())) return;
-                if (amounts[0]>0) GiveMeat(loot[0],amounts[0]);
-                for(int i=1;i<amounts.Length;i++)
-                    for(int n=0;n<amounts[i];n++)
-                        if (!Give(loot[i],PlayerManager.InventoryInstantiateFlags.EnableNotificationFlag))
-                            throw new InvalidOperationException("Не удалось добавить "+Labels[i]);
-                if (blade) {
-                    var tool=blade.m_BodyHarvestItem;
-                    if (tool && tool.m_HPDecreasePerHourUse>0)
-                        blade.Degrade(tool.m_HPDecreasePerHourUse*Species.Seconds(amounts)/60f);
-                    else blade.DegradeOnUse();
-                }
-                GameManager.GetHungerComponent()?.RemoveReserveCalories(Species.Seconds(amounts)*1.5f);
-                Say("Добыча добавлена в рюкзак.");
-            } finally { Close(); }
+            // Permissions, distance, tool and prefabs were checked before sending
+            // finish. A later pause or inspect must not discard a consumed grant.
+            if (!job.Player || job.Player!=GameManager.GetPlayerManagerComponent())
+                throw new InvalidOperationException("Получатель добычи больше недоступен.");
+            Trace("grant",job.Player,job.Request);
+            var blade=job.Blade;
+            if (amounts[0]>0) GiveMeat(job.Player,job.Loot[0],amounts[0]);
+            for(int i=1;i<amounts.Length;i++)
+                for(int n=0;n<amounts[i];n++)
+                    if (!Give(job.Player,job.Loot[i],PlayerManager.InventoryInstantiateFlags.EnableNotificationFlag))
+                        throw new InvalidOperationException("Не удалось добавить "+Labels[i]);
+            if (blade && blade.m_InPlayerInventory && !blade.IsWornOut()) {
+                var tool=blade.m_BodyHarvestItem;
+                if (tool && tool.m_HPDecreasePerHourUse>0)
+                    blade.Degrade(tool.m_HPDecreasePerHourUse*Species.Seconds(amounts)/60f);
+                else blade.DegradeOnUse();
+            }
+            GameManager.GetHungerComponent()?.RemoveReserveCalories(Species.Seconds(amounts)*1.5f);
+            Say("Добыча добавлена в рюкзак.");
         }
-        static GearItem Give(GearItem prefab,PlayerManager.InventoryInstantiateFlags flags)
+        static GearItem Give(PlayerManager player,GearItem prefab,PlayerManager.InventoryInstantiateFlags flags)
         {
             bool previous=SkyCoopClient.GearsSync.s_NoSyncFlag;
             try {
                 SkyCoopClient.GearsSync.s_NoSyncFlag=true;
-                return owner.InstantiateItemInPlayerInventory(prefab,1,1f,flags);
+                return player.InstantiateItemInPlayerInventory(prefab,1,1f,flags);
             } finally { SkyCoopClient.GearsSync.s_NoSyncFlag=previous; }
         }
         static float CaloriesPerKg(GearItem meat)
@@ -125,14 +187,14 @@ namespace Carcass.ClientSide
             float kilos=meat.WeightKG / ItemWeight.FromKilograms(1);
             return kilos>0 ? meat.m_FoodItem.m_CaloriesTotal/kilos : 0;
         }
-        static void GiveMeat(GearItem prefab,int units)
+        static void GiveMeat(PlayerManager player,GearItem prefab,int units)
         {
             float density=CaloriesPerKg(prefab);
             if (!(density>0) || !float.IsFinite(density)) throw new InvalidOperationException("Нет калорийности мяса");
             while(units>0) {
                 int portion=Math.Min(units,Species.MeatUnitsPerKg);
                 float kg=(float)portion/Species.MeatUnitsPerKg;
-                var meat=Give(prefab,PlayerManager.InventoryInstantiateFlags.DoNotStack);
+                var meat=Give(player,prefab,PlayerManager.InventoryInstantiateFlags.DoNotStack);
                 if (!meat || !meat.m_FoodItem) throw new InvalidOperationException("Не удалось добавить мясо");
                 meat.WeightKG=ItemWeight.FromKilograms(kg);
                 meat.m_FoodItem.m_CaloriesTotal=density*kg;
@@ -140,16 +202,13 @@ namespace Carcass.ClientSide
                 units-=portion;
             }
         }
-        static string Amount(int slot,int n) => slot==0
-            ? ((float)n/Species.MeatUnitsPerKg).ToString("0.##",System.Globalization.CultureInfo.GetCultureInfo("ru-RU"))
-            : n.ToString();
         static bool Playable() => ready && session!=null && ModMain.Client?.m_IsReady==true &&
             ModMain.Client.m_HostEndPoint?.ConnectionState==ConnectionState.Connected &&
             session.Scene==ModMain.GetCurrentSceneName() && !SkyCoopClient.Minimalizer.s_LoadingFlag;
-        static bool Eligible(PlayerManager pm,bool locked) => pm && !GameManager.s_IsGameplaySuspended && !GameManager.m_IsPaused &&
-            !InterfaceManager.IsOverlayActiveImmediate() && GameManager.GetConditionComponent() &&
-            !GameManager.GetConditionComponent().IsConsideredDead() &&
-            pm.GetControlMode()==(locked?PlayerControlMode.Locked:PlayerControlMode.Normal);
+        static bool Eligible(PlayerManager pm) => pm && pm.GetControlMode()==PlayerControlMode.Normal &&
+            !GameManager.s_IsGameplaySuspended && !GameManager.m_IsPaused && !SkyCoopClient.CanvasUI.m_ChatIsOpen &&
+            !uConsole.m_On && !InterfaceManager.IsOverlayActiveImmediate() && !pm.IsInspectModeActive() &&
+            pm.IsCharacterControllerEnabled() && GameManager.GetConditionComponent() && !GameManager.GetConditionComponent().IsConsideredDead();
         static GearItem FindBlade()
         {
             var inventory=GameManager.GetInventoryComponent();
@@ -159,36 +218,46 @@ namespace Carcass.ClientSide
             }
             return null;
         }
-        static string AnimalName(string prefab) => Species.Group(prefab) switch {
-            "deer"=>prefab=="WILDLIFE_Doe"?"Лань":"Олень","wolf"=>"Волк","bear"=>"Медведь","moose"=>"Лось",
-            "rabbit"=>"Заяц","bird"=>"Куропатка","cougar"=>"Пума",_=>"Туша"
-        };
         public static Comps.NetworkPlayer.Actions Activity(Comps.NetworkPlayer.Actions original)
         {
-            var job=session?.Pending;
+            var job=Pending;
             return original==Comps.NetworkPlayer.Actions.None && job!=null && job.Token!=Guid.Empty
                 ? Comps.NetworkPlayer.Actions.Harvesting : original;
         }
         static bool Press(KeyCode key) => Input.GetKeyDown(key);
+        static bool Hit(BodyView view,Ray ray,float best,out float hit) =>
+            view.Bounds.IntersectRay(ray,out hit) && hit<best &&
+            !Physics.Raycast(ray,Mathf.Max(0,hit-0.1f),Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+        static bool StillInFocus(Body body)
+        {
+            var camera=GameManager.GetMainCamera();
+            var player=GameManager.GetPlayerTransform();
+            return camera && player && Vector3.Distance(player.position,BodyView.Position(body))<=Reach &&
+                Views.TryGetValue(body.Id,out var view) && Hit(view,new Ray(camera.transform.position,camera.transform.forward),4f,out _);
+        }
         public static void Update()
         {
-            try { Frame(); } catch(Exception e) { Log(e); Close(); }
+            try { Frame(); } catch(Exception e) { Log(e); Close("error"); }
         }
         static void Frame()
         {
+            focus=null;
             if (!Playable()) {
-                if (opened!=null) Close();
+                if (opened!=null) Close("unavailable");
                 if (session!=null && ModMain.Client?.m_HostEndPoint?.ConnectionState!=ConnectionState.Connected) Reset();
                 return;
             }
             var pm=GameManager.GetPlayerManagerComponent();
+            if(nextFrameTrace!=null && Time.frameCount!=transitionFrame) {
+                Trace(nextFrameTrace,pm);
+                nextFrameTrace=null;
+            }
             var transform=GameManager.GetPlayerTransform();
             var camera=GameManager.GetMainCamera();
-            if (!pm || !transform || !camera) { if(opened!=null) Close(); return; }
+            if (!pm || !transform || !camera) { if(opened!=null) Close("no-player-or-camera"); return; }
             Vector3 position=transform.position;
             var ray=new Ray(camera.transform.position,camera.transform.forward);
             float best=4f;
-            focus=null;
             foreach(var b in session.Bodies.Values) {
                 float distance=Vector3.Distance(position,BodyView.Position(b));
                 if(distance>80f) {
@@ -200,70 +269,63 @@ namespace Carcass.ClientSide
                     try { Views[b.Id]=view=BodyView.Create(b); Retry.Remove(b.Id); }
                     catch(Exception e) { Log(e); Retry[b.Id]=Now+15f; continue; }
                 }
-                if(distance<=2.9f && view.Bounds.IntersectRay(ray,out var hit) && hit<best &&
-                    !Physics.Raycast(ray,Mathf.Max(0,hit-0.1f),Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore)) {
+                if(distance<=Reach && Hit(view,ray,best,out var hit)) {
                     focus=b.Id; best=hit;
                 }
             }
             if(opened==null) {
                 if (focus==null) return;
-                if (!Eligible(pm,false)) { focus=null; return; }
+                if (!Eligible(pm) || transitionFrame==Time.frameCount) {
+                    if(Press(KeyCode.G) && transitionFrame!=Time.frameCount) Trace("blocked/G",pm);
+                    focus=null; return;
+                }
                 if (!Press(KeyCode.G)) return;
                 notice=null; opened=focus; owner=pm; row=Array.FindIndex(session.Bodies[focus].Left,n=>n>0); take=new int[Species.Slots];
-                pm.SetControlMode(PlayerControlMode.Locked);
+                origin=position;
+                transitionFrame=Time.frameCount;
+                Trace("open/G",pm);
+                nextFrameTrace="after-open";
                 return;
             }
-            if(!session.Bodies.TryGetValue(opened,out var body) || !Eligible(pm,true) ||
-                Vector3.Distance(position,BodyView.Position(body))>2.9f || (!session.Finishing && (Press(KeyCode.Backspace) || Press(KeyCode.Escape)))) {
-                Close(); return;
-            }
-            if(session.Pending!=null) {
-                if (Now>deadline || (Species.NeedsBlade(take) && (!blade || !blade.m_InPlayerInventory || blade.IsWornOut()))) { Close(); return; }
-                if (session.Pending.Token!=Guid.Empty && Now>=due && !session.Finishing) Send(session.Finish());
+            if(!session.Bodies.TryGetValue(opened,out var body)) { Close("removed"); return; }
+            if(pm!=owner || !Eligible(pm)) { Close("control"); return; }
+            if(Vector3.Distance(position,BodyView.Position(body))>Reach) { Close("range"); return; }
+            if(Vector3.Distance(position,origin)>MovementTolerance) { Close("movement"); return; }
+            if(transitionFrame==Time.frameCount) return;
+            if(Press(KeyCode.Backspace)) { Close("Backspace"); return; }
+            if(Press(KeyCode.G)) { Close("G"); return; }
+            // CanvasUI.Update runs later in this very frame and reads main Return.
+            if(Press(KeyCode.Return)) returnFrame=Time.frameCount;
+            if(work!=null) {
+                if (Now>deadline) { Close("timeout"); return; }
+                if(work.State.Finishing) return;
+                if (Species.NeedsBlade(take) && (!work.Blade || !work.Blade.m_InPlayerInventory || work.Blade.IsWornOut())) { Close("tool"); return; }
+                if (Pending.Token!=Guid.Empty && Now>=due) {
+                    var finish=work.State.Finish();
+                    submitted.Add(finish.Action,work);
+                    Trace("finish",pm);
+                    Send(finish);
+                }
                 return;
             }
-            for(int i=0;i<take.Length;i++) take[i]=Math.Min(take[i],body.Left[i]);
-            if (body.Left[row]==0) row=Array.FindIndex(body.Left,n=>n>0);
-            if(Press(KeyCode.UpArrow) || Press(KeyCode.DownArrow)) {
-                int step=Input.GetKeyDown(KeyCode.UpArrow)?-1:1;
-                do {row=(row+step+Species.Slots)%Species.Slots;} while(body.Left[row]==0);
-            }
-            int stepSize=row==0 && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) ? Species.MeatUnitsPerKg : 1;
-            if(Press(KeyCode.Home)) take[row]=0;
-            if(Press(KeyCode.End)) take[row]=body.Left[row];
-            if(Press(KeyCode.LeftArrow)) take[row]=Math.Max(0,take[row]-stepSize);
-            if(Press(KeyCode.RightArrow)) take[row]=Math.Min(body.Left[row],take[row]+stepSize);
+            UpdateSelection(body);
             if(!Press(KeyCode.Return) && !Press(KeyCode.KeypadEnter)) return;
             if(!Species.Fits(take,body.Left)) { Say("Проверьте выбранное количество."); return; }
-            blade=Species.NeedsBlade(take)?FindBlade():null;
+            var blade=Species.NeedsBlade(take)?FindBlade():null;
             if(Species.NeedsBlade(take) && !blade) { Say("Нужен исправный нож или топор."); return; }
-            loot=BodyView.ResolveLoot(body,take);
+            var loot=BodyView.ResolveLoot(body,take);
             float density=loot!=null && take[0]>0 ? CaloriesPerKg(loot[0]) : 1;
             if(loot==null || !(density>0) || !float.IsFinite(density)) { Say("Игра не нашла предмет для выбранной части."); return; }
             deadline=Now+10;
-            Send(session.Start(body,take));
+            work=new Work(session.Scene,body,take,pm,blade,loot);
+            Trace("start",pm);
+            Send(work.Request);
         }
-        public static void Draw()
+
+        [HarmonyPatch(typeof(SkyCoopClient.CanvasUI),nameof(SkyCoopClient.CanvasUI.ToggleChat))]
+        static class HarvestReturn
         {
-            if(session==null) return;
-            float w=Mathf.Min(Screen.width-20,480), x=(Screen.width-w)/2;
-            if(opened!=null && session.Bodies.TryGetValue(opened,out var body)) {
-                float y=(Screen.height-300)/2;
-                GUI.Box(new Rect(x,y,w,300),"Разделка  ·  "+AnimalName(body.Prefab));
-                string lines="";
-                for(int i=0;i<Species.Slots;i++) {
-                    if(Species.Stock(body.Prefab)[i]==0) continue;
-                    lines+=(i==row?"▶  ":"     ")+Labels[i]+"     "+Amount(i,take[i])+" из "+Amount(i,body.Left[i])+"\n";
-                }
-                string action=session.Pending==null
-                    ? "↑ ↓  Выбрать часть     ← →  Количество\nShift  Шаг 1 кг     Home / End  Ничего / Всё\nEnter  Начать     Backspace  Закрыть"
-                    : session.Pending.Token==Guid.Empty?"Запрос хосту…":session.Finishing?"Получение добычи…":
-                    "Разделка…  "+Mathf.CeilToInt(Mathf.Max(0,due-Now))+" с     Backspace  Отменить";
-                GUI.Label(new Rect(x+24,y+36,w-48,240),lines+"\n"+
-                    (Species.NeedsBlade(take)?"Нужен нож или топор":"Руками")+"   ·   "+Species.Seconds(take)+" с\n\n"+action);
-            } else if(focus!=null && session.Bodies.TryGetValue(focus,out var hover))
-                GUI.Box(new Rect(x,Screen.height*0.68f,w,32),"G   Разделать   ·   "+AnimalName(hover.Prefab));
-            if(notice!=null && Now<noticeEnd) GUI.Box(new Rect(x,Screen.height*0.82f,w,38),notice);
+            static bool Prefix() => returnFrame!=Time.frameCount || SkyCoopClient.CanvasUI.m_ChatIsOpen;
         }
     }
 
