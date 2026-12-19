@@ -1,33 +1,34 @@
-# Game Version Compatibility
+# SkyCoop Reborn — UX Edition
 
-| Branch | Game Versions | Status |
-|--------|--------------|--------|
-| [Reborn](https://github.com/Filigrani/SkyCoop/tree/Reborn) | 2.60+ | Playable |
-| [BeforeTFTFT](https://github.com/Filigrani/SkyCoop/tree/BeforeTFTFT) | 2.01 – 2.02 | Legacy Version |
-| [main](https://github.com/Filigrani/SkyCoop/tree/main) | — | Legacy codebase (abandoned) |
+Experimental multiplayer mod prerelease for **The Long Dark 2.61 on Windows x64 (Steam)**, based on SkyCoop RebornV1. This unofficial fork, `uxerror/SkyCoop`, adds shared wildlife carcasses, harvesting and a server save fix. The in-game harvest UI is currently in Russian.
 
-> For setup help, join the [Discord](https://discord.gg/ydmufU2HHj).
+## Playtest `ux-v1.0.0-test.2`
 
-# SkyCoop Reborn
+[Download the Windows installer ZIP](https://github.com/uxerror/SkyCoop/releases/download/ux-v1.0.0-test.2/SkyCoop-Windows-uxerror-test2.zip) · [Release page](https://github.com/uxerror/SkyCoop/releases/tag/ux-v1.0.0-test.2)
 
-**Sky Co-op Reborn** is multiplayer mod for [The Long Dark](https://store.steampowered.com/app/305620) game, that powered by [Melon Loader](https://github.com/LavaGang/MelonLoader) by [Lava Gang](https://github.com/LavaGang).
+1. Close the game. Back up your game saves, server/world saves and existing mod installation separately. Use a new world for this test.
+2. If you trust the download, right-click the ZIP, open **Properties > Unblock** (if shown) and apply before extraction.
+3. Extract the entire ZIP into a folder, run `Install.cmd` and select `tld.exe` in your Steam installation when prompted. Review the component replacement prompt if upgrading. The installer moves recognized existing components into a `SkyCoop-Backup-*` folder in the game directory.
+4. Launch The Long Dark through Steam and select **Multiplayer**. The host and all peers must use the same build. Play with trusted peers only.
 
-Reborn is not just updated versions of the mod from 2.02 versions of the game but writen by hand from ground up entirely new mod, to support newest versions of the game [The Long Dark](https://store.steampowered.com/app/305620), and latest [Melon Loader](https://github.com/LavaGang/MelonLoader) version.
+The installer needs internet access to GitHub and NuGet for pinned, checksum-verified dependencies. A copy of `SkyCoop-uxerror-test2.zip` beside `Install.ps1` is used locally after SHA-256 verification. It installs MelonLoader 0.7.4 and, if needed, the x64 .NET 6 Desktop Runtime from Microsoft. .NET 6 has reached end of support.
 
-# FAQ
+### Manual patch for an existing RebornV1 installation
 
-- Q. **Is reborn made by same team as old mod?**
-	A. Yes
+Download [SkyCoop-uxerror-test2.zip](https://github.com/uxerror/SkyCoop/releases/download/ux-v1.0.0-test.2/SkyCoop-uxerror-test2.zip). With the game closed and backups made, extract the five DLLs into the game directory, retaining their `Mods/` and `UserLibs/` paths and replacing the two existing SkyCoop DLLs. This requires the existing RebornV1 installation and its dependencies.
 
-- Q. **Is it AI slop?**
-	A. No, mod is written by hand, almost 2 years of work of uneployeed labour was put in to it, you can look at [commits](https://github.com/Filigrani/SkyCoop/commits/Reborn/) to see history of our changes and obserer how reborn step-by-step end up being the modification it is today.
+## Harvest controls
 
-- Q. **Reborn supports DLCs?**
-	A. Mod suppots playing simultaneously with players who don't have any DLCs, and with owners of Tales From The Far Territory and Iron Road, in any combinations. However, not all the conent of this DLCs is currently 100% synced.
+- Aim at a carcass from within 2.9 m and press **G**. Movement locks while selecting and harvesting.
+- **↑ / ↓** select a resource. **← / →** decrease/increase the amount in 0.25 kg meat steps or one item. Hold **Shift** for 1 kg meat steps.
+- **Home / End** clear the selected row or select all of its remaining resource.
+- **Enter** (including numpad Enter) starts harvesting. Hide and claw require a usable knife or hatchet in your inventory. Other parts can be harvested by hand.
+- **Backspace** or **Esc** closes the menu or cancels harvesting before the completion request is sent. Esc can also pause the game. Once the reward is pending, wait for the host's response.
 
-- Q. **Is it 100% complete?**
-	A. No, however major part of the work has already been done. Full list of features will be listed soon.
+Shared resources remain available for other players until the carcass is depleted. This is a test build with potential save and gameplay issues. Windows installation and in-game Unity behavior still need playtesting.
 
-More FAQ in our [Discord](https://discord.gg/ydmufU2HHj).
+## Source and credits
 
-We don't own [The Long Dark](https://store.steampowered.com/app/305620)! [The Long Dark](https://store.steampowered.com/app/305620) belong to [Hinterland Studio Inc](https://hinterlandgames.com/).
+The separate [Carcass/ build instructions and test checklist](Carcass/README.md) describe patching the pinned RebornV1 binaries and building the five-DLL overlay.
+
+Based on the original MIT-licensed [Filigrani/SkyCoop](https://github.com/Filigrani/SkyCoop) project. See the [MIT license](LICENSE). The Long Dark belongs to Hinterland Studio Inc.

@@ -1,0 +1,2 @@
+using System; using System.Linq; using Mono.Cecil; using Mono.Cecil.Cil;
+class Inspect {static void Main(string[] a){ using var m=ModuleDefinition.ReadModule(a[0]);var d=m.GetTypes().SelectMany(t=>t.Methods).Single(x=>x.DeclaringType.Name==a[1] && x.Name==a[2]); var il=d.Body.Instructions; foreach(var i in il){if(a.Length==3 || (il.IndexOf(i)>=int.Parse(a[3]) && il.IndexOf(i)<int.Parse(a[4])))Console.WriteLine($"{il.IndexOf(i)}: {i}");}}}

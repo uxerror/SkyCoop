@@ -1,0 +1,10 @@
+!SaveFix/Patch.csproj
+/build/
+/dist/
+/game/
+/runtime6/
+/net6ref/
+/Sandbox
+__pycache__/
+SaveFix/bin/
+SaveFix/obj/
