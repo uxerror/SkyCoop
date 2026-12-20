@@ -27,11 +27,12 @@ def variants():
     assert len(names)==17,names
     return sorted(names)
 
-def harvest_client_tests():
-    client=compile_cs('HarvestDraw',['src/Harvest.cs','src/HarvestMenu.cs','src/BitmapCard.cs',
-        'tests/HarvestDraw.cs','tests/HarvestInput.cs','tests/HarvestEnvironment.cs'],[B/'Carcass.Shared.dll',NET])
-    for args in [('--input',),()]:
-        run(RT,client,*args,env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
+def regression_exe(prod):
+    files=['tests/'+s+'.cs' for s in ('Regression','Ux31','Wire','Baseline','HarvestDraw',
+                                     'HarvestInput','HarvestEnvironment','HarvestAssets','Meat','NativePanel','RabbitSettlements','RabbitInteraction')]
+    files.extend(prod/'src'/(s+'.cs') for s in ('Harvest','BodyView','NativeHarvest','RabbitClient','HarvestMenu','BitmapCard'))
+    return compile_cs('Regression',files,[B/SV,NET,B/'Carcass.Server.dll',B/'Carcass.Shared.dll'],
+                      main='Carcass.ClientSide.Harvest')
 
 def suite(loopback):
     out=H/'dist/carcass'
@@ -40,17 +41,17 @@ def suite(loopback):
         copy(src,B/src.name)
     run(RT,baseline,expected=42)
     run(sys.executable,H/'build.py',show=False)
-    first=(out/'SHA256SUMS').read_bytes()
+    first=(B/'carcass-SHA256SUMS').read_bytes()
     with tempfile.TemporaryDirectory(dir=B) as scratch:
         clean=Path(scratch)
         for path in [H/'build.py', H/'toolchain.py', *(H/'src').glob('*.cs')]:
             copy(path,clean/path.relative_to(H))
         run(sys.executable,clean/'build.py',show=False)
-        assert (clean/'dist/carcass/SHA256SUMS').read_bytes()==first
+        assert (clean/'build/carcass-SHA256SUMS').read_bytes()==first
 
     expected={f'Mods/{SV}',f'Mods/{CL}',*[f'UserLibs/Carcass.{p}.dll' for p in ['Server','Client','Shared']]}
     actual={x.relative_to(out).as_posix() for x in out.rglob('*') if x.is_file()}
-    assert actual==expected|{'SHA256SUMS'},actual
+    assert actual==expected|{"SHA256SUMS"} and (out/"SHA256SUMS").read_bytes()==first,actual
     assert first.decode().splitlines()==[sha(out/p)+'  '+p for p in sorted(expected)]
     for name in expected:
         copy(out/name,B/Path(name).name)
@@ -58,7 +59,6 @@ def suite(loopback):
     run(RT,baseline)
     audit=compile_cs('Audit',['tests/Audit.cs'],[CECIL])
     run(RT,audit,G,out)
-    harvest_client_tests()
     catalog=json.loads((G/'tld_Data/StreamingAssets/aa/catalog.json').read_bytes())
     assets={Path(s).stem for s in catalog['m_InternalIds'] if s.endswith('.prefab')}
     core={'CORPSE_Deer','CORPSE_Doe','CORPSE_Wolf','CORPSE_Moose','GEAR_RabbitCarcass','GEAR_Gut',
@@ -66,10 +66,16 @@ def suite(loopback):
           *('GEAR_RawMeat'+s for s in ['Deer','Wolf','Bear','Moose','Rabbit'])}
     assert core<=assets,core-assets
     print(f'GREEN {len(core)} base visual and reward prefab paths in local catalog',flush=True)
-    regression=compile_cs('Regression',['tests/Regression.cs','tests/Wire.cs','tests/Baseline.cs'],
-                          [B/SV,NET,B/'Carcass.Server.dll',B/'Carcass.Shared.dll'],main='Regression')
+    regression=regression_exe(H)
     with tempfile.TemporaryDirectory(dir=B) as scratch:
         tmp=Path(scratch)
+        run(RT,regression,'--rabbit32',tmp/'rabbit32',
+            env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
+        run(RT,regression,'--rabbit-settlements',tmp/'settlements',
+            env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
+        run(RT,regression,'--rabbit',tmp/'rabbit-world')
+        for args in [('--meat',tmp/'meat-world'),('--ground',),('--native',tmp/'native-world'),('--input',),()]:
+            run(RT,regression,'--client',*args,env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
         all_species=tmp/'variants.txt'
         all_species.write_text('\n'.join(variants()))
         run(RT,regression,all_species,tmp/'world')
@@ -90,4 +96,30 @@ def suite(loopback):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--loopback',action='store_true')
-    suite(parser.parse_args().loopback)
+    parser.add_argument('--meat',type=Path,metavar='SOURCE_TREE',
+                        help='probe ground meat using these client sources and local build dependencies')
+    parser.add_argument('--rabbit32',type=Path,metavar='SOURCE_TREE',
+                        help='probe rabbit targeting, pickup, inventory and ground harvest using these client sources')
+    parser.add_argument('--rabbit-settlements',type=Path,metavar='BUILT_TREE',
+                        help='run just the rabbit settlement regressions against this built 3.1 tree')
+    args=parser.parse_args()
+    if args.meat or args.rabbit32:
+        # Only the client sources vary. The shared protocol and host are unchanged.
+        out=H/'dist/carcass'
+        for dll in (out/'Mods'/SV,out/'UserLibs/Carcass.Server.dll',out/'UserLibs/Carcass.Shared.dll',
+                    NET,G/'UserLibs/Mono.Nat.dll'):
+            copy(dll,B/dll.name)
+        with tempfile.TemporaryDirectory(dir=B) as scratch:
+            probe=['--rabbit32'] if args.rabbit32 else ['--client','--meat']
+            sys.exit(sp.run([RT,regression_exe((args.rabbit32 or args.meat).resolve()),*probe,scratch],cwd=B,timeout=120,
+                            env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'}).returncode)
+    if args.rabbit_settlements:
+        prod=args.rabbit_settlements.resolve()
+        out=prod/'dist/carcass'
+        for dll in (out/'Mods'/SV,out/'UserLibs/Carcass.Server.dll',out/'UserLibs/Carcass.Shared.dll',
+                    NET,G/'UserLibs/Mono.Nat.dll'):
+            copy(dll,B/dll.name)
+        with tempfile.TemporaryDirectory(dir=B) as scratch:
+            sys.exit(sp.run([RT,regression_exe(prod),'--rabbit-settlements',scratch],cwd=B,timeout=120,
+                            env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'}).returncode)
+    suite(args.loopback)

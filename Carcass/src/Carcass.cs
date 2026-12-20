@@ -42,6 +42,8 @@ namespace Carcass
         public float[] Pose { get; set; } // xyz, quaternion xyzw
         public int[] Left { get; set; }
         public int Version { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool WholeRabbit => Prefab=="WILDLIFE_Rabbit" && Left!=null && Left.SequenceEqual(Species.Stock(Prefab));
         public bool Valid() => Guid.TryParseExact(Id, "D", out _) && Version > 0 && Version < int.MaxValue - 2 &&
             Species.Fits(Left, Species.Stock(Prefab)) && Pose?.Length == 7 && Pose.All(float.IsFinite) &&
             Pose.Skip(3).Sum(v=>v*v) is > 0.99f and < 1.01f;

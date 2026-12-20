@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Il2Cpp;
 using Il2CppTLD.IntBackedUnit;
 using LiteNetLib;
@@ -16,7 +17,7 @@ namespace Carcass.ClientSide
         static readonly string[] Tools={"GEAR_Knife","GEAR_KnifeImprovised","GEAR_CougarClawKnife","GEAR_Hatchet","GEAR_HatchetImprovised"};
         static readonly Dictionary<string,BodyView> Views=new();
         static readonly Dictionary<string,float> Retry=new();
-        static bool ready;
+        static bool ready, installed;
         static ClientSession session;
         static string focus, opened, notice;
         static int row;
@@ -28,18 +29,34 @@ namespace Carcass.ClientSide
             public readonly ClientSession State;
             public readonly PlayerManager Player;
             public readonly GearItem Blade;
+            readonly bool hadHarvestItem;
+            public bool ToolUsable => Blade && !Blade.IsWornOut() && (!hadHarvestItem || Blade.m_BodyHarvestItem);
             public readonly GearItem[] Loot;
+            public readonly float MeatCaloriesPerKg;
             public readonly Message Request;
-            public Work(string scene,Body body,int[] amounts,PlayerManager player,GearItem blade,GearItem[] loot)
+            readonly SkyCoop.Client connection;
+            readonly object peer;
+            public Work(string scene,Body body,int[] amounts,PlayerManager player,GearItem blade,GearItem[] loot,float density)
             {
                 State=new ClientSession(scene);
                 State.Bodies.Add(body.Id,body);
                 Request=State.Start(body,amounts);
+                connection=ModMain.Client;
+                peer=connection.m_HostEndPoint;
                 Player=player;
                 Blade=blade;
+                hadHarvestItem=blade && blade.m_BodyHarvestItem;
                 Loot=loot;
+                MeatCaloriesPerKg=density;
             }
-            public void Grant(string prefab,int[] amounts) => Reward(this,amounts);
+            public void Grant(string prefab,int[] amounts)
+            {
+                if(ModMain.Client!=connection || connection.m_HostEndPoint!=peer ||
+                    connection.m_HostEndPoint?.ConnectionState!=ConnectionState.Connected ||
+                    SkyCoopClient.Minimalizer.s_LoadingFlag || session?.Scene!=Request.Scene ||
+                    ModMain.GetCurrentSceneName()!=Request.Scene) { Trace("discard/detached-grant",Player,Request); return; }
+                Reward(this,amounts);
+            }
         }
         static Work work;
         static readonly Dictionary<Guid,Work> submitted=new();
@@ -53,12 +70,21 @@ namespace Carcass.ClientSide
         static float Now => Time.realtimeSinceStartup;
         static void Say(string msg) { notice=msg; noticeEnd=Now+4; }
         static void Log(Exception e) => SkyCoop.Logger.Log(ConsoleColor.Red,"Carcass: "+e);
-        public static void Install()
+        public static void Install(MelonLoader.MelonBase mod)
         {
             try {
-                new HarmonyLib.Harmony("skycoop.carcass.v1").PatchAll(typeof(Harvest).Assembly);
+                if(!installed) {
+                    new HarmonyLib.Harmony("skycoop.carcass.v1").PatchAll(typeof(Harvest).Assembly);
+                    installed=true;
+                }
+                mod.OnUnregister.Subscribe(Shutdown,0,true);
                 ready=true;
             } catch(Exception e) { Log(e); }
+        }
+        public static void Shutdown()
+        {
+            ready=false;
+            Reset();
         }
         static void Send(Message m)
         {
@@ -84,13 +110,16 @@ namespace Carcass.ClientSide
         static void Close(string reason)
         {
             if(opened!=null) {
+                if(native!=null && Press(KeyCode.Return)) returnFrame=Time.frameCount;
                 Trace("close/"+reason,owner);
                 transitionFrame=Time.frameCount;
                 nextFrameTrace="after-close";
             }
             var cancel=work!=null && !work.State.Finishing ? work.State.Cancel() : null;
             opened=null; focus=null; take=null; owner=null; work=null;
-            Send(cancel);
+            try { Send(cancel); }
+            catch(Exception e) { Log(e); } // The host can expire the lease if cancellation cannot be sent.
+            finally { CloseNative(); }
         }
         static void ClearViews()
         {
@@ -100,7 +129,7 @@ namespace Carcass.ClientSide
         }
         public static void Reset()
         {
-            try { Close("reset"); ClearViews(); } catch(Exception e) { Log(e); }
+            try { ClearRabbits(); Close("reset"); ClearViews(); } catch(Exception e) { Log(e); }
             submitted.Clear();
             session=null; notice=null;
             try { ReleaseMenu(); } catch(Exception e) { Log(e); }
@@ -115,10 +144,17 @@ namespace Carcass.ClientSide
             if(type!=Message.Response) return false;
             try {
                 var m=Message.Read(reader);
+                if(m?.Body?.Prefab=="WILDLIFE_Rabbit")
+                    RabbitLog("receive",m.Body.Id,$"op={m.Op} packetScene={m.Scene} valid={m.Body.Valid()} v={m.Body.Version} left={string.Join(",",m.Body.Left??Array.Empty<int>())}");
                 if(session==null || m==null || session.Scene!=m.Scene) return true;
+                if (RabbitMessage(m)) return true;
                 if (m.Op is "reset" or "body" or "remove") {
-                    if (m.Op=="reset") { Close("snapshot"); ClearViews(); }
+                    if (m.Op=="reset") { ClearRabbits(false); Close("snapshot"); ClearViews(); }
                     session.Receive(m,Send,null);
+                    if(m.Op=="body" && native!=null && opened!=null && !NativeStockCurrent()) {
+                        Say("Остаток изменился. Откройте тушу заново.");
+                        Close("stale");
+                    }
                     if (m.Op=="remove" && m.Id!=null) {
                         if (opened==m.Id) Close("removed");
                         if (Views.Remove(m.Id,out var v)) v.Dispose();
@@ -157,17 +193,28 @@ namespace Carcass.ClientSide
                 throw new InvalidOperationException("Получатель добычи больше недоступен.");
             Trace("grant",job.Player,job.Request);
             var blade=job.Blade;
-            if (amounts[0]>0) GiveMeat(job.Player,job.Loot[0],amounts[0]);
-            for(int i=1;i<amounts.Length;i++)
-                for(int n=0;n<amounts[i];n++)
-                    if (!Give(job.Player,job.Loot[i],PlayerManager.InventoryInstantiateFlags.EnableNotificationFlag))
-                        throw new InvalidOperationException("Не удалось добавить "+Labels[i]);
-            if (blade && blade.m_InPlayerInventory && !blade.IsWornOut()) {
+            // A destroyed Unity wrapper still represents a selected tool. Only
+            // a managed null means hands. A dropped tool can still pay in place.
+            if (blade is not null) {
+                if (!job.ToolUsable) {
+                    Say("Выбранный инструмент недоступен. Добыча не выдана.");
+                    return;
+                }
+                float hp=blade.m_CurrentHP;
                 var tool=blade.m_BodyHarvestItem;
                 if (tool && tool.m_HPDecreasePerHourUse>0)
                     blade.Degrade(tool.m_HPDecreasePerHourUse*Species.Seconds(amounts)/60f);
                 else blade.DegradeOnUse();
+                if (!blade || !(blade.m_CurrentHP<hp || blade.IsWornOut())) {
+                    Say("Не удалось подтвердить износ инструмента. Добыча не выдана.");
+                    return;
+                }
             }
+            if (amounts[0]>0) GiveMeat(job.Player,job.Loot[0],amounts[0],job.MeatCaloriesPerKg);
+            for(int i=1;i<amounts.Length;i++)
+                for(int n=0;n<amounts[i];n++)
+                    if (!Give(job.Player,job.Loot[i],PlayerManager.InventoryInstantiateFlags.EnableNotificationFlag))
+                        throw new InvalidOperationException("Не удалось добавить "+Labels[i]);
             GameManager.GetHungerComponent()?.RemoveReserveCalories(Species.Seconds(amounts)*1.5f);
             Say("Добыча добавлена в рюкзак.");
         }
@@ -179,26 +226,17 @@ namespace Carcass.ClientSide
                 return player.InstantiateItemInPlayerInventory(prefab,1,1f,flags);
             } finally { SkyCoopClient.GearsSync.s_NoSyncFlag=previous; }
         }
-        static float CaloriesPerKg(GearItem meat)
+        static void GiveMeat(PlayerManager player,GearItem prefab,int units,float density)
         {
-            if (!meat || !meat.m_FoodItem) return 0;
-            if (meat.m_FoodWeight && meat.m_FoodWeight.m_CaloriesPerKG>0)
-                return meat.m_FoodWeight.m_CaloriesPerKG;
-            float kilos=meat.WeightKG / ItemWeight.FromKilograms(1);
-            return kilos>0 ? meat.m_FoodItem.m_CaloriesTotal/kilos : 0;
-        }
-        static void GiveMeat(PlayerManager player,GearItem prefab,int units)
-        {
-            float density=CaloriesPerKg(prefab);
-            if (!(density>0) || !float.IsFinite(density)) throw new InvalidOperationException("Нет калорийности мяса");
             while(units>0) {
                 int portion=Math.Min(units,Species.MeatUnitsPerKg);
                 float kg=(float)portion/Species.MeatUnitsPerKg;
                 var meat=Give(player,prefab,PlayerManager.InventoryInstantiateFlags.DoNotStack);
-                if (!meat || !meat.m_FoodItem) throw new InvalidOperationException("Не удалось добавить мясо");
+                var food=meat && meat!=prefab ? meat.gameObject.GetComponent<FoodItem>() : null;
+                if (!food) throw new InvalidOperationException("Не удалось добавить мясо в рюкзак.");
                 meat.WeightKG=ItemWeight.FromKilograms(kg);
-                meat.m_FoodItem.m_CaloriesTotal=density*kg;
-                meat.m_FoodItem.m_CaloriesRemaining=density*kg;
+                food.m_CaloriesTotal=density*kg;
+                food.m_CaloriesRemaining=density*kg;
                 units-=portion;
             }
         }
@@ -225,16 +263,105 @@ namespace Carcass.ClientSide
                 ? Comps.NetworkPlayer.Actions.Harvesting : original;
         }
         static bool Press(KeyCode key) => Input.GetKeyDown(key);
-        static bool Hit(BodyView view,Ray ray,float best,out float hit) =>
-            view.Bounds.IntersectRay(ray,out hit) && hit<best &&
-            !Physics.Raycast(ray,Mathf.Max(0,hit-0.1f),Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
-        static bool StillInFocus(Body body)
+        static bool InteractionReleased()
         {
+            var input=InputManager.m_InputSystem;
+            return input!=null && !input.GetButton(InputManager.InputAction.Interact) &&
+                !input.GetButtonUnpressed(InputManager.InputAction.Interact);
+        }
+        static Il2CppStructArray<RaycastHit> sightHits;
+        const float AimRange=4f;
+        static int ReadSightHits(Ray ray,float distance)
+        {
+            sightHits??=new Il2CppStructArray<RaycastHit>(8);
+            return Physics.RaycastNonAlloc(ray,sightHits,distance,Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+        }
+        static bool Hit(BodyView view,Ray ray,float best,out float hit,bool physical=false)
+        {
+            var bounds=view.IsRabbit && !physical ? view.RabbitAim : view.Bounds;
+            if(!VisibleBounds(bounds,ray,best,out hit)) return false;
+            if(!view.IsRabbit) return true;
+            // A wall can lie between the soft margin and the actual mesh.
+            // Include the Gear layer and ignore only this view's own collider.
+            var center=view.Bounds.center;
+            var sight=new Ray(ray.origin,center-ray.origin);
+            int count=ReadSightHits(sight,Vector3.Distance(ray.origin,center));
+            if(count==sightHits.Length) return false;
+            for(int i=0;i<count;i++) {
+                var collider=sightHits[i].collider;
+                if(collider && (!view.Interaction || collider.gameObject!=view.Interaction.gameObject)) return false;
+            }
+            return true;
+        }
+        static bool RabbitInput(PlayerManager pm,BodyView view)
+        {
+            return !PopupBase.IsPopupActive() && pm.AllowInteractionWithObjects() && !pm.IsHoldingWildlifeItem() &&
+                !pm.PlayerIsZooming() && !pm.IsStaminaAiming() &&
+                (pm.ActiveInteraction==null || pm.ActiveInteraction.GetInteractiveObject()==view.Interaction.gameObject);
+        }
+        static bool VisibleBounds(Bounds bounds,Ray ray,float best,out float hit) =>
+            bounds.IntersectRay(ray,out hit) && hit<AimRange && hit<=best &&
+            !Physics.Raycast(ray,Mathf.Max(0,hit-0.005f),Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+        static string RabbitSurface(BodyView view,RaycastHit hit)
+        {
+            if(!hit.collider || hit.normal.y<0.5f || view.Bounds.SqrDistance(hit.point)>0.14f*0.14f) return "outside";
+            if(hit.collider.GetComponentInParent<GearItem>() ||
+                hit.collider.GetComponentInParent<Il2CppTLD.Interactions.BaseInteraction>()) return "other-target";
+            return "floor";
+        }
+        static bool FloorBeforeBox(BodyView view,Ray ray,float entry)
+        {
+            if(entry>=AimRange) return false;
+            // Every obstruction up to the box must be eligible ground. A nearer
+            // floor cannot excuse a wall or item just behind it.
+            int count=ReadSightHits(ray,entry);
+            if(count==sightHits.Length) return false;
+            bool floor=false;
+            for(int i=0;i<count;i++) {
+                var hit=sightHits[i];
+                if(hit.collider && hit.collider.gameObject==view.Interaction.gameObject) continue;
+                if(RabbitSurface(view,hit)!="floor") return false;
+                floor=true;
+            }
+            return floor;
+        }
+        static string AimTarget(out bool exactCollider,GameObject collider=null)
+        {
+            exactCollider=false;
+            if(Views.Count==0) return null;
             var camera=GameManager.GetMainCamera();
             var player=GameManager.GetPlayerTransform();
-            return camera && player && Vector3.Distance(player.position,BodyView.Position(body))<=Reach &&
-                Views.TryGetValue(body.Id,out var view) && Hit(view,new Ray(camera.transform.position,camera.transform.forward),4f,out _);
+            if(!camera || !player) return null;
+            var ray=new Ray(camera.transform.position,camera.transform.forward);
+            var position=player.position;
+            string target=null;
+            float nearest=AimRange, colliderEntry=float.PositiveInfinity;
+            float rabbitEntry=float.PositiveInfinity;
+            for(int pass=0;pass<2 && target==null;pass++) {
+                bool physical=pass==0;
+                foreach(var (id,view) in Views) {
+                    if(!view.Interaction || (!physical && !view.IsRabbit)) continue;
+                    var body=session.Bodies.GetValueOrDefault(id)??stuns.GetValueOrDefault(id)?.Body;
+                    if(body==null || Vector3.Distance(position,BodyView.Position(body))>Reach) continue;
+                    if(!physical && view.Bounds.IntersectRay(ray,out var entry) && !FloorBeforeBox(view,ray,entry)) continue;
+                    if(!Hit(view,ray,nearest,out var hit,physical)) continue;
+                    if(physical && view.IsRabbit) rabbitEntry=hit;
+                    if(physical && collider && view.Interaction.gameObject==collider) colliderEntry=hit;
+                    // The stable body ID breaks ties even if Unity reports the other collider.
+                    if(hit==nearest && string.CompareOrdinal(id,target)>=0) continue;
+                    target=id;
+                    nearest=hit;
+                }
+            }
+            // A non-rabbit winner shares the rabbit's input guards only at the same physical entry.
+            if(rabbitEntry==nearest && Views[target] is { IsRabbit: false } winner) {
+                var pm=GameManager.GetPlayerManagerComponent();
+                if(!pm || !RabbitInput(pm,winner)) return null;
+            }
+            exactCollider=colliderEntry==nearest;
+            return target;
         }
+        static bool StillInFocus(Body body) => AimTarget(out _)==body.Id;
         public static void Update()
         {
             try { Frame(); } catch(Exception e) { Log(e); Close("error"); }
@@ -242,6 +369,9 @@ namespace Carcass.ClientSide
         static void Frame()
         {
             focus=null;
+            RabbitFrame();
+            if(retiring.Count!=0) retiring.RemoveAll(target=>!target);
+            if(native!=null && opened==null) CloseNative();
             if (!Playable()) {
                 if (opened!=null) Close("unavailable");
                 if (session!=null && ModMain.Client?.m_HostEndPoint?.ConnectionState!=ConnectionState.Connected) Reset();
@@ -254,44 +384,61 @@ namespace Carcass.ClientSide
             }
             var transform=GameManager.GetPlayerTransform();
             var camera=GameManager.GetMainCamera();
-            if (!pm || !transform || !camera) { if(opened!=null) Close("no-player-or-camera"); return; }
+            if (!pm || !transform || (!camera && native==null)) { if(opened!=null) Close("no-player-or-camera"); return; }
             Vector3 position=transform.position;
-            var ray=new Ray(camera.transform.position,camera.transform.forward);
-            float best=4f;
-            foreach(var b in session.Bodies.Values) {
+            foreach(var b in session.Bodies.Values.Concat(stuns.Values.Select(s=>s.Body))) {
                 float distance=Vector3.Distance(position,BodyView.Position(b));
                 if(distance>80f) {
                     if(Views.Remove(b.Id,out var far)) far.Dispose();
                     continue;
                 }
-                if(!Views.TryGetValue(b.Id,out var view)) {
+                if(!Views.ContainsKey(b.Id)) {
                     if(Retry.TryGetValue(b.Id,out var next) && Now<next) continue;
-                    try { Views[b.Id]=view=BodyView.Create(b); Retry.Remove(b.Id); }
-                    catch(Exception e) { Log(e); Retry[b.Id]=Now+15f; continue; }
+                    try { Views[b.Id]=BodyView.Create(b,stuns.ContainsKey(b.Id)); Retry.Remove(b.Id); }
+                    catch(Exception e) {
+                        if(b.Prefab=="WILDLIFE_Rabbit") RabbitLog("view-error",b.Id,e.Message);
+                        else Log(e);
+                        Retry[b.Id]=Now+15f; continue;
+                    }
                 }
-                if(distance<=Reach && Hit(view,ray,best,out var hit)) {
-                    focus=b.Id; best=hit;
+            }
+            focus=AimTarget(out _);
+            foreach(var (id,view) in Views) {
+                if(!view.IsRabbit) continue;
+                var b=session.Bodies.GetValueOrDefault(id)??stuns.GetValueOrDefault(id)?.Body;
+                if(b==null) continue;
+                float distance=Vector3.Distance(position,BodyView.Position(b));
+                if(distance<=Reach+1) {
+                    string state=distance>Reach ? "range" : focus!=id ? "ray-miss/blocked" :
+                        !Eligible(pm) || !RabbitInput(pm,view) ? "input-blocked" : "focus";
+                    if(view.LastAim!=state) {
+                        view.LastAim=state;
+                        RabbitLog("aim",b.Id,$"{state} distance={distance:F2} mode={pm.GetControlMode()} allow={pm.AllowInteractionWithObjects()} overlay={InterfaceManager.IsOverlayActiveImmediate()}");
+                    }
                 }
             }
             if(opened==null) {
                 if (focus==null) return;
-                if (!Eligible(pm) || transitionFrame==Time.frameCount) {
+                var focused=Views[focus];
+                if (!Eligible(pm) || transitionFrame==Time.frameCount || (focused.IsRabbit && !RabbitInput(pm,focused))) {
                     if(Press(KeyCode.G) && transitionFrame!=Time.frameCount) Trace("blocked/G",pm);
                     focus=null; return;
                 }
-                if (!Press(KeyCode.G)) return;
-                notice=null; opened=focus; owner=pm; row=Array.FindIndex(session.Bodies[focus].Left,n=>n>0); take=new int[Species.Slots];
-                origin=position;
-                transitionFrame=Time.frameCount;
-                Trace("open/G",pm);
+                if (!Press(KeyCode.G) || !(Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) ||
+                    carry!=null || RabbitUnsettled(focus) || stuns.ContainsKey(focus) || !session.Bodies.TryGetValue(focus,out var stock)) return;
+                BeginSelection(pm,stock);
+                if(focused.IsRabbit) RabbitLog("ground",stock.Id,"Shift+G v="+stock.Version);
+                Trace("bitmap/Shift+G",pm);
                 nextFrameTrace="after-open";
                 return;
             }
             if(!session.Bodies.TryGetValue(opened,out var body)) { Close("removed"); return; }
-            if(pm!=owner || !Eligible(pm)) { Close("control"); return; }
+            if(pm!=owner || !(native!=null ? NativeControl(pm) : Eligible(pm))) { Close("control"); return; }
             if(Vector3.Distance(position,BodyView.Position(body))>Reach) { Close("range"); return; }
             if(Vector3.Distance(position,origin)>MovementTolerance) { Close("movement"); return; }
             if(transitionFrame==Time.frameCount) return;
+            if(native!=null && native.AwaitRelease && InteractionReleased())
+                native.AwaitRelease=false;
             if(Press(KeyCode.Backspace)) { Close("Backspace"); return; }
             if(Press(KeyCode.G)) { Close("G"); return; }
             // CanvasUI.Update runs later in this very frame and reads main Return.
@@ -299,7 +446,7 @@ namespace Carcass.ClientSide
             if(work!=null) {
                 if (Now>deadline) { Close("timeout"); return; }
                 if(work.State.Finishing) return;
-                if (Species.NeedsBlade(take) && (!work.Blade || !work.Blade.m_InPlayerInventory || work.Blade.IsWornOut())) { Close("tool"); return; }
+                if (work.Blade is not null && (!work.ToolUsable || !work.Blade.m_InPlayerInventory)) { Close("tool"); return; }
                 if (Pending.Token!=Guid.Empty && Now>=due) {
                     var finish=work.State.Finish();
                     submitted.Add(finish.Action,work);
@@ -308,16 +455,97 @@ namespace Carcass.ClientSide
                 }
                 return;
             }
+            if(native!=null) return;
             UpdateSelection(body);
             if(!Press(KeyCode.Return) && !Press(KeyCode.KeypadEnter)) return;
             if(!Species.Fits(take,body.Left)) { Say("Проверьте выбранное количество."); return; }
             var blade=Species.NeedsBlade(take)?FindBlade():null;
             if(Species.NeedsBlade(take) && !blade) { Say("Нужен исправный нож или топор."); return; }
-            var loot=BodyView.ResolveLoot(body,take);
-            float density=loot!=null && take[0]>0 ? CaloriesPerKg(loot[0]) : 1;
-            if(loot==null || !(density>0) || !float.IsFinite(density)) { Say("Игра не нашла предмет для выбранной части."); return; }
+            StartWork(body,pm,blade);
+        }
+
+        static void BeginSelection(PlayerManager pm,Body b)
+        {
+            notice=null; opened=b.Id; owner=pm; row=Array.FindIndex(b.Left,n=>n>0);
+            take=new int[Species.Slots]; origin=GameManager.GetPlayerTransform().position;
+            transitionFrame=Time.frameCount;
+        }
+
+        // FindInteractiveObject's stock postfix already recognizes Reborn's dropped gear.
+        // Preserve the game's first choice. A rabbit also accepts a nearby
+        // unclaimed ground hit when the current camera still sees the body.
+        public static void FindGround(RaycastHit hit,ref GearItem gi,ref GameObject interactive)
+        {
+            if(opened!=null || carry!=null || !Playable() || !hit.collider) return;
+            var obj=hit.collider.gameObject;
+            var id=AimTarget(out bool exactCollider,obj);
+            if(id==null || !Views.TryGetValue(id,out var view)) return;
+            var target=view.Interaction.gameObject;
+            bool tied=exactCollider && obj!=target;
+            bool otherInteraction=interactive && interactive!=target && !(tied && interactive==obj);
+            var pm=GameManager.GetPlayerManagerComponent();
+            if(view.IsRabbit) {
+                string result;
+                if(gi || otherInteraction) result="other-target";
+                else {
+                    result=obj==target || tied ? "collider" : RabbitSurface(view,hit);
+                    if((result=="collider" || result=="floor") && (!Eligible(pm) || !RabbitInput(pm,view))) result="blocked";
+                }
+                if(view.LastRay!=result) {
+                    view.LastRay=result;
+                    RabbitLog("find",id,$"{result} hit={obj.name} layer={obj.layer} native={(interactive?interactive.name:"-")} gear={(gi?gi.name:"-")}");
+                }
+                if(result!="collider" && result!="floor") return;
+            } else if((obj!=target && !tied) || (tied && gi) || otherInteraction || !Eligible(pm)) return;
+            interactive=target;
+            gi=null;
+        }
+
+        [HarmonyPatch(typeof(Il2CppTLD.Interactions.SimpleInteraction),nameof(Il2CppTLD.Interactions.SimpleInteraction.PerformInteraction))]
+        static class GroundInteract
+        {
+            static bool Prefix(Il2CppTLD.Interactions.SimpleInteraction __instance,ref bool __result)
+            {
+                if(!__instance || !Playable()) return true;
+                var id=Views.FirstOrDefault(kv=>kv.Value.Interaction==__instance).Key;
+                if(id==null) return true;
+                __result=false;
+                var pm=GameManager.GetPlayerManagerComponent();
+                var view=Views[id];
+                if(view.IsRabbit) RabbitLog("interact",id,$"opened={opened} carry={carry!=null} eligible={Eligible(pm)} input={pm && RabbitInput(pm,view)} transition={transitionFrame==Time.frameCount}");
+                if(opened!=null || carry!=null || native!=null || !Eligible(pm) || !pm.AllowInteractionWithObjects() ||
+                    pm.IsHoldingWildlifeItem() || transitionFrame==Time.frameCount || (view.IsRabbit && !RabbitInput(pm,view))) return false;
+                try {
+                    stuns.TryGetValue(id,out var stun);
+                    var b=stun?.Body??session.Bodies.GetValueOrDefault(id);
+                    if(b==null || !StillInFocus(b)) {
+                        if(view.IsRabbit) RabbitLog("interact-blocked",id,b==null ? "removed" : "aim/range/obstruction");
+                        return false;
+                    }
+                    __result=true;
+                    if(stun!=null || b.WholeRabbit) { RequestRabbit(pm,b,stun); return false; }
+                    if(view.IsRabbit) { RabbitGround(pm,b,"Тушка уже частично разделана."); return false; }
+                    if(!b.Left.Take(3).Any(n=>n>0)) {
+                        Say("Остаток туши доступен через Shift+G."); return false;
+                    }
+                    BeginSelection(pm,b);
+                    Trace("native/interact "+b.Prefab,pm);
+                    OpenNative(b);
+                } catch(Exception e) {
+                    Trace("native/unavailable "+e.Message,pm);
+                    Say("Меню недоступно. Shift+G — запасное меню.");
+                    Close("native-unavailable");
+                }
+                return false;
+            }
+        }
+
+        static void StartWork(Body body,PlayerManager pm,GearItem blade)
+        {
+            var loot=BodyView.ResolveLoot(body,take,out float density,out string error,forWork:true,panelMeat:native?.Target.m_MeatPrefab);
+            if(loot==null) { Say(error); return; }
             deadline=Now+10;
-            work=new Work(session.Scene,body,take,pm,blade,loot);
+            work=new Work(session.Scene,body,take,pm,blade,loot,density);
             Trace("start",pm);
             Send(work.Request);
         }
@@ -331,6 +559,7 @@ namespace Carcass.ClientSide
 
     static class ManagedAnimal
     {
+        internal static Comps.BaseAiHook WildHook(WildlifeItem item) => item && item.m_BaseAi ? Hook(item.m_BaseAi) : Hook(item);
         internal static Comps.BaseAiHook Hook(Component c) => ModMain.IsMultiplayer() && c ? c.GetComponentInParent<Comps.BaseAiHook>() : null;
     }
     [HarmonyPatch(typeof(BaseAi),nameof(BaseAi.EnterDead))]
@@ -359,9 +588,9 @@ namespace Carcass.ClientSide
     [HarmonyPatch(typeof(BaseAi),nameof(BaseAi.MaybeSpawnCarcassSiteIfFarEnough))]
     static class NoCarcassSite { static bool Prefix(BaseAi __instance) => !ManagedAnimal.Hook(__instance); }
     [HarmonyPatch(typeof(WildlifeItem),nameof(WildlifeItem.PickupWildlifeItem))]
-    static class NoWildlifePickup { static bool Prefix(WildlifeItem __instance) => !ManagedAnimal.Hook(__instance); }
+    static class NoWildlifePickup { static bool Prefix(WildlifeItem __instance) => Harvest.PermitPickup(__instance) || !Harvest.BlockLocalCarcass(__instance); }
     [HarmonyPatch(typeof(WildlifeItem),nameof(WildlifeItem.SpawnCarcass))]
-    static class NoPortableCarcass { static bool Prefix(WildlifeItem __instance) => !ManagedAnimal.Hook(__instance); }
+    static class NoPortableCarcass { static bool Prefix(WildlifeItem __instance) => !Harvest.BlockLocalCarcass(__instance); }
     [HarmonyPatch(typeof(BodyHarvest),nameof(BodyHarvest.InteractWithBodyHarvest))]
-    static class NoLocalHarvest { static bool Prefix(BodyHarvest __instance) => !ManagedAnimal.Hook(__instance); }
+    static class NoLocalHarvest { static bool Prefix(BodyHarvest __instance) => !Harvest.IsProxy(__instance) && !ManagedAnimal.Hook(__instance); }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Collections.Generic;
 using System.Text;
 using Il2Cpp;
 using UnityEngine;
@@ -18,6 +19,8 @@ namespace Carcass.ClientSide
             "deer"=>prefab=="WILDLIFE_Doe"?"Лань":"Олень","wolf"=>"Волк","bear"=>"Медведь","moose"=>"Лось",
             "rabbit"=>"Заяц","bird"=>"Куропатка","cougar"=>"Пума",_=>"Туша"
         };
+
+        internal static string DisplayName(Body b) => AnimalName(b.Prefab);
 
         static void UpdateSelection(Body body)
         {
@@ -75,12 +78,18 @@ namespace Carcass.ClientSide
                 bool showNotice=notice!=null && now<noticeEnd;
                 Body body=null;
                 var id=opened??focus;
-                if(id!=null) session.Bodies.TryGetValue(id,out body);
+                if(id!=null) body=session.Bodies.GetValueOrDefault(id)??stuns.GetValueOrDefault(id)?.Body;
                 // SkyCoop also polls the network and updates its UI after our
                 // Update prefix. Repaint must not resurrect a stale action prompt.
-                if(body!=null && (!Playable() || !Eligible(GameManager.GetPlayerManagerComponent()) ||
-                    (opened==null && !StillInFocus(body)))) body=null;
-                if(body==null && !showNotice) return;
+                var pm=GameManager.GetPlayerManagerComponent();
+                if(body!=null && (native!=null || !Playable() || !Eligible(pm))) body=null;
+                if(body!=null && opened==null && (!StillInFocus(body) || (Views[body.Id].IsRabbit &&
+                    (carry!=null || RabbitUnsettled(body.Id) || !RabbitInput(pm,Views[body.Id]))))) body=null;
+                string status=null;
+                if(native!=null && opened!=null && work!=null && NativeControl(owner))
+                    status=Pending.Token==Guid.Empty?"Запрос хосту…":work.State.Finishing?"Получение добычи…":
+                        "Разделка…  "+Mathf.CeilToInt(Mathf.Max(0,due-now))+" с";
+                if(body==null && !showNotice && status==null) return;
 
                 var tint=GUI.color;
                 var matrix=GUI.matrix;
@@ -97,8 +106,14 @@ namespace Carcass.ClientSide
                             reportedMenu=true;
                             SkyCoop.Logger.Log(ConsoleColor.Gray,$"Carcass: bitmap menu drawn, {Screen.width}x{Screen.height}, {body.Prefab}, Left=[{string.Join(",",body.Left)}], row={row}");
                         }
-                    } else if(body!=null) menuCard.Draw("G   Разделать   ·   "+AnimalName(body.Prefab),0.68f,0.16f);
+                    } else if(body!=null) {
+                        string prompt=stuns.ContainsKey(body.Id) ? "Заяц   ·   Взять в руки (ЛКМ)" :
+                            body.Prefab=="WILDLIFE_Rabbit" ? "Заяц   ·   "+(body.WholeRabbit?"Взять тушку":"Разделать тушку")+" (ЛКМ)\nShift+G   Разделать на земле" :
+                            "Разделать   ·   "+AnimalName(body.Prefab)+"\nShift+G   Запасное меню";
+                        menuCard.Draw(prompt,0.68f,0.16f);
+                    }
                     if(showNotice) noticeCard.Draw(notice,0.90f,0.16f);
+                    else if(status!=null) noticeCard.Draw(status,0.90f,0.16f);
                 } finally {
                     GUI.depth=depth;
                     GUI.color=tint;

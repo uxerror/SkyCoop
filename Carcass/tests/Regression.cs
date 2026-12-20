@@ -17,12 +17,13 @@ using static SkyCoopServer.DataStr;
 class Regression
 {
     static void Check(bool ok,string msg) { if(!ok) throw new Exception(msg); }
-    sealed class MemoryWire : Transport
+    internal sealed class MemoryWire : Transport
     {
         public long Clock=100;
         public List<NetPeer> Ends=new();
         public List<Wire.View> Views=new();
         public Server Server;
+        public Action<int,NetDataReader> ClientReceive;
         internal override long Now => Clock;
         internal override List<NetPeer> Peers(Server s) => Ends.ToList();
         internal override bool Connected(Server s,NetPeer peer) => Ends.Any(p=>ReferenceEquals(p,peer));
@@ -30,6 +31,10 @@ class Regression
         internal override void Send(NetPeer p,Message message)
         {
             var r=new NetDataReader(message.Packet(Message.Response).CopyData());
+            if(p.Id==0 && ClientReceive!=null) {
+                ClientReceive(r.GetInt(),r);
+                return;
+            }
             Views[p.Id].Read(r.GetInt(),r,cmd=>Request(p.Id,cmd));
         }
         internal static NetPeer Endpoint(int id)
@@ -77,8 +82,10 @@ class Regression
         return loaded;
     }
 
-    static int Main(string[] args)
+    internal static int Main(string[] args)
     {
+        if(args[0]=="--rabbit") return RabbitWireTest.Run(args[1]);
+        if(args[0]=="--client") return Carcass.ClientSide.Harvest.ClientMain(args.Skip(1).ToArray());
         if(args[0]=="--loopback"){Wire.Run(args[1]); return 0;}
         FilesManager.SetSavesFolder(args[1]);
         var s=Baseline.World();

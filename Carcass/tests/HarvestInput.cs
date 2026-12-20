@@ -29,7 +29,7 @@ namespace Carcass.ClientSide
             // after the Harvest.Update prefix in ModMain.OnUpdate.
             if(key==KeyCode.Return && !uConsole.m_On) CanvasUI.ToggleChat();
         }
-        static void Fixture()
+        static void Fixture(string prefab="WILDLIFE_Rabbit")
         {
             Reset();
             Time.frameCount++;
@@ -43,16 +43,18 @@ namespace Carcass.ClientSide
             InterfaceManager.immediate=InterfaceManager.cached=false;
             CanvasUI.m_ChatIsOpen=uConsole.m_On=Minimalizer.s_LoadingFlag=Physics.obstruction=false;
             ModMain.Client=new();
-            Enter("Lake");
-            Deliver(new Message {Op="body",Scene="Lake",Body=new Body { Id=rabbitId,Prefab="WILDLIFE_Rabbit",
-                Version=1,Left=Species.Stock("WILDLIFE_Rabbit"),Pose=new float[]{0,0,1,0,0,0,1} }});
+            ModMain.scene="Lake";
+            Enter(ModMain.scene);
+            Deliver(new Message {Op="body",Scene="Lake",Body=new Body { Id=rabbitId,Prefab=prefab,
+                Version=1,Left=Species.Stock(prefab),Pose=new float[]{0,0,1,0,0,0,1} }});
             Tick();
             Check(focus==rabbitId,"fixture missing G prompt");
         }
         static void OpenRabbit()
         {
-            Tick(KeyCode.G);
-            Check(opened==rabbitId,"G did not open rabbit");
+            Input.shift=true;
+            try { Tick(KeyCode.G); } finally { Input.shift=false; }
+            Check(opened==rabbitId,"Shift+G did not open rabbit");
         }
         static Message RequestMeat(KeyCode enter=KeyCode.KeypadEnter)
         {
@@ -83,7 +85,7 @@ namespace Carcass.ClientSide
         {
             GUI.images.Clear();
             Draw();
-            return LocateInk("G   РАЗ").HasValue;
+            return LocateInk("SHIFT").HasValue;
         }
         static int InputTests()
         {
@@ -212,6 +214,11 @@ namespace Carcass.ClientSide
                     s.Contains("inspect=False gear=GEAR_Stone") && s.Contains("context=HUD") &&
                     s.Contains("overlay=False") && s.Contains("chat=False")),"missing input-owner snapshot");
             });
+            Scenario("cancel send throws during local reset and snapshot reset",CancelSendDuringReset);
+            Scenario("late grant charges the dropped selected tool",DroppedToolGrant);
+            Scenario("unpayable selected tool consumes the grant without loot",UnpayableToolGrant);
+            Scenario("selected tool costs nothing on denial or pre-finish cancel",DeniedOrCancelledTool);
+            Scenario("player replacement while native panel is bound or rebound",NativePlayerReplacement);
             return failed==0?0:42;
         }
     }

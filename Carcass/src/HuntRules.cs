@@ -27,7 +27,7 @@ namespace Carcass.ServerSide
             peer.Send(message.Packet(Message.Response), DeliveryMethod.ReliableOrdered);
         internal virtual void RemoveLive(NetPeer peer, string id) => ServerSend.SendAnimalRemoved(peer, id);
     }
-    public static class Rules
+    public static partial class Rules
     {
         sealed class Lease
         {
@@ -40,6 +40,7 @@ namespace Carcass.ServerSide
         }
         sealed class Session
         {
+            public Dictionary<string,Stun> Rabbits=new();
             public Transport Net = new();
             public Dictionary<int,Lease> Jobs = new();
         }
@@ -54,7 +55,7 @@ namespace Carcass.ServerSide
         public static void Death(AnimalEntity a, Server s, SceneData sc)
         {
             lock (Gate) {
-                if (!Current(s,sc) || a.m_GUID == null || !sc.m_Animals.TryGetValue(a.m_GUID,out var live) ||
+                if (SuspendedRabbit(a) || !Current(s,sc) || a.m_GUID == null || !sc.m_Animals.TryGetValue(a.m_GUID,out var live) ||
                     live != a || !(a.m_Health <= 0)) return;
                 sc.m_Animals.Remove(a.m_GUID);
                 if (!a.m_Summoned && a.m_SpawnerGUID != null && sc.m_AnimalSpawners.TryGetValue(a.m_SpawnerGUID,out var sp))
@@ -107,9 +108,11 @@ namespace Carcass.ServerSide
                 var net = Sessions.GetOrCreateValue(s).Net;
                 net.Send(peer,new Message { Op="reset",Scene=name });
                 foreach (var b in Table(sc).Values) net.Send(peer,State(sc,b));
+                foreach(var stun in Sessions.GetOrCreateValue(s).Rabbits.Values)
+                    if(stun.Scene==sc && stun.Holder==null) net.Send(peer,stun.Show);
             }
         }
-        static bool Allowed(Server s, NetPeer peer, SceneData sc, Body b)
+        static bool Allowed(Server s, NetPeer peer, SceneData sc, Body b,float reach=3f)
         {
             var p = s.GetPlayerDataByNetPeer(peer);
             if (!Sessions.GetOrCreateValue(s).Net.Connected(s,peer) || p == null || p.m_PlayerID != peer.Id || p.m_Scene != sc.m_SceneName ||
@@ -117,17 +120,21 @@ namespace Carcass.ServerSide
                 p.m_IsWorking || p.m_VisualData.m_LastAction is 4 or 5 or 6 or 7 ||
                 p.m_VisualData.m_InVehicle || !string.IsNullOrEmpty(p.m_CarSeat) ||
                 !string.IsNullOrEmpty(p.m_InteractionGUID) || !Current(s,sc)) return false;
-            return Vector3.DistanceSquared(p.m_Position,new Vector3(b.Pose[0],b.Pose[1],b.Pose[2])) <= 9f;
+            return Vector3.DistanceSquared(p.m_Position,new Vector3(b.Pose[0],b.Pose[1],b.Pose[2])) <= reach*reach;
         }
         public static void Leave(Server server, int player)
         {
             lock (Gate) {
-                if (server != null && Sessions.TryGetValue(server,out var session))
+                if (server != null && Sessions.TryGetValue(server,out var session)) {
                     session.Jobs.Remove(player);
+                    foreach(var stun in session.Rabbits.Values.Where(x=>x.Holder?.Id==player).ToArray())
+                        EndStun(server,session,stun);
+                }
             }
         }
         static void Sweep(Server s, Session session)
         {
+            SweepRabbits(s,session);
             if (session.Jobs.Count == 0) return;
             foreach (var job in session.Jobs.Values.ToArray())
                 if (session.Net.Now > job.Due + 15000 || !Allowed(s,job.Peer,job.Scene,job.Body) ||
@@ -171,17 +178,18 @@ namespace Carcass.ServerSide
             if (type != Message.Request) return false;
             var req = Message.Read(reader);
             if (peer == null || req?.Scene == null || !Guid.TryParseExact(req.Id,"D",out _) ||
-                req.Body!=null || req.Seconds!=0 || req.Action == Guid.Empty || req.Version < 1 ||
-                req.Op is not ("start" or "finish" or "cancel")) return true;
+                req.Body!=null || req.Seconds!=0 || req.Action == Guid.Empty || req.Version < 1) return true;
             lock (Gate) {
                 var session = Sessions.GetOrCreateValue(s);
                 Sweep(s,session);
+                if(RabbitRequest(s,session,peer,req)) return true;
+                if(req.Op is not ("start" or "finish" or "cancel")) return true;
                 var player = s.GetPlayerDataByNetPeer(peer);
                 var reply = new Message { Op="denied",Scene=req.Scene,Id=req.Id,Action=req.Action };
                 if (player?.m_Scene == req.Scene && s.m_ScenesData.m_LoadedScenes.TryGetValue(req.Scene,out var sc) &&
                     Table(sc).TryGetValue(req.Id,out var b) && Allowed(s,peer,sc,b) && b.Version == req.Version) {
                     session.Jobs.TryGetValue(peer.Id,out var job);
-                    if (req.Op == "start" && job == null && b.Version<int.MaxValue-5 && req.Token == Guid.Empty && Species.Fits(req.Take,b.Left) &&
+                    if (req.Op == "start" && job == null && !session.Rabbits.Values.Any(x=>x.Holder==peer) && b.Version<int.MaxValue-5 && req.Token == Guid.Empty && Species.Fits(req.Take,b.Left) &&
                         !session.Jobs.Values.Any(j=>j.Body == b)) {
                         b.Version++;
                         var seconds = Species.Seconds(req.Take);

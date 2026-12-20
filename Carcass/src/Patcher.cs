@@ -52,6 +52,11 @@ class Patcher
         var d=Method("SkyCoopServer.DataStr/AnimalEntity","Death");
         d.Body=new MethodBody(d);
         foreach(var i in new[]{I(Ldarg_0),I(Ldarg_1),I(Ldarg_2),CallHook("Death"),I(Ret)}) d.Body.GetILProcessor().Append(i);
+        foreach(string method in new[]{"Update","CanDespawn","Damage"}) {
+            var animal=Method("SkyCoopServer.DataStr/AnimalEntity",method);
+            var skip=new[]{I(Ldarg_0),CallHook("SuspendedRabbit"),Instruction.Create(Brfalse,animal.Body.Instructions[0])};
+            Prefix(animal,skip.Concat(method=="CanDespawn"?new[]{I(Ldc_I4_0),I(Ret)}:new[]{I(Ret)}).ToArray());
+        }
         Dispatch(Method("SkyCoopServer.Server","ExecutePacketEvent"),Ldarg_0,Ldarg_1,Ldarg_2,Ldarg_3);
         Prefix(Method("SkyCoopServer.Server","Update"),I(Ldarg_0),CallHook("Tick"));
         Prefix(Method("SkyCoopServer.ScenesDataManager","SendAllGears"),I(Ldarg_0),I(Ldarg_1),I(Ldarg_2),CallHook("Replay"));
@@ -89,12 +94,21 @@ class Patcher
     }
     void ClientPatch()
     {
+        AtReturn(Method("SkyCoopClient.GearsSync/PlayerManager_FindInteractiveObject","Postfix"),
+            I(Ldarg_1),I(Ldarg_2),I(Ldarg_3),CallHook("FindGround"));
+        var stun=Method("SkyCoopClient.AnimalsManager/SpawnRegion_Stun","Prefix");
+        Prefix(stun,I(Ldarg_0),CallHook("NetworkStone"),Instruction.Create(Brfalse,stun.Body.Instructions[0]),I(Ldc_I4_0),I(Ret));
+        var awake=Method("SkyCoopClient.Minimalizer/BodyHarvest_Awake","Postfix");
+        Prefix(awake,I(Ldarg_0),CallHook("KeepNativeHarvest"),Instruction.Create(Brfalse,awake.Body.Instructions[0]),I(Ret));
+        var update=Method("SkyCoop.Comps/BaseAiHook","Update");
+        Prefix(update,I(Ldarg_0),CallHook("HeldPresentation"),Instruction.Create(Brfalse,update.Body.Instructions[0]),I(Ret));
         Dispatch(Method("SkyCoop.Client","ExecutePacketEvent"),Ldarg_0,Ldarg_1);
         AtReturn(Method("SkyCoop.PlayersManager","GetCurrentAction"),CallHook("Activity"));
         Prefix(Method("SkyCoop.ModMain","OnGUI"),CallHook("Draw"));
         Prefix(Method("SkyCoop.ModMain","OnUpdate"),CallHook("Update"));
-        AtReturn(Method("SkyCoop.ModMain","OnInitializeMelon"),CallHook("Install"));
+        AtReturn(Method("SkyCoop.ModMain","OnInitializeMelon"),I(Ldarg_0),CallHook("Install"));
         Prefix(Method("SkyCoop.Client","Dispose"),CallHook("Reset"));
+        Prefix(Method("SkyCoop.ModMain","OnApplicationQuit"),CallHook("Shutdown"));
         Prefix(Method("SkyCoopClient.Minimalizer","OnStartedLoading"),CallHook("Reset"));
         Prefix(Method("SkyCoop.ClientSend","SendNewScene"),I(Ldarg_0),CallHook("Enter"));
     }

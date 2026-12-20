@@ -69,10 +69,10 @@ class Audit
         using var shared=Read("UserLibs/Carcass.Shared.dll");
         using var rules=Read("UserLibs/Carcass.Server.dll");
         Compare(game+"/Mods/SkyCoopServer.dll",server,"SceneData::Save","SceneData::Load","AnimalEntity::Death",
-            "ScenesDataManager::SendAllGears","Server::Update","Server::ExecutePacketEvent",
+            "AnimalEntity::Update","AnimalEntity::CanDespawn","AnimalEntity::Damage","ScenesDataManager::SendAllGears","Server::Update","Server::ExecutePacketEvent",
             "PlayersDataManager::PlayerChangeScene","PlayersDataManager::OnPlayerDisconnect");
-        Compare(game+"/Mods/SkyCoopClient.dll",client,"Client::ExecutePacketEvent","ModMain::OnGUI","ModMain::OnUpdate",
-            "ModMain::OnInitializeMelon","PlayersManager::GetCurrentAction","Minimalizer::OnStartedLoading","Client::Dispose","ClientSend::SendNewScene");
+        Compare(game+"/Mods/SkyCoopClient.dll",client,"PlayerManager_FindInteractiveObject::Postfix","BaseAiHook::Update","SpawnRegion_Stun::Prefix","BodyHarvest_Awake::Postfix","Client::ExecutePacketEvent","ModMain::OnGUI","ModMain::OnUpdate",
+            "ModMain::OnInitializeMelon","ModMain::OnApplicationQuit","PlayersManager::GetCurrentAction","Minimalizer::OnStartedLoading","Client::Dispose","ClientSend::SendNewScene");
         Dispatch(server,"SkyCoopServer.Server",4); Dispatch(client,"SkyCoop.Client",2);
         Wired(client,"ModMain","OnGUI","Harvest::Draw");
         Wired(client,"ModMain","OnUpdate","Harvest::Update","LiteNetManager::PollEvents","Server::Update");
@@ -80,10 +80,14 @@ class Audit
         Wired(client,"ClientSend","SendNewScene","Harvest::Enter");
         Wired(client,"Minimalizer","OnStartedLoading","Harvest::Reset");
         Wired(client,"Client","Dispose","Harvest::Reset");
+        Wired(client,"ModMain","OnApplicationQuit","Harvest::Shutdown");
         Wired(client,"PlayersManager","GetCurrentAction","Harvest::Activity");
         Wired(view,"Harvest","Install","Harmony::PatchAll");
+        Wired(view,"Harvest","Shutdown","Harvest::Reset");
         Wired(view,"Harvest","Update","Harvest::Frame");
-        Wired(view,"Harvest","Frame","BodyView::Create","Work::.ctor","BodyView::ResolveLoot","ClientSession::Finish","Harvest::Send");
+        Wired(view,"GroundInteract","Prefix","Harvest::RequestRabbit","Harvest::StillInFocus","Harvest::OpenNative");
+        Wired(view,"Harvest","Frame","BodyView::Create","Harvest::StartWork","ClientSession::Finish","Harvest::Send");
+        Wired(view,"Harvest","StartWork","Work::.ctor","BodyView::ResolveLoot","Harvest::Send");
         Wired(view,"Work",".ctor","ClientSession::Start");
         Wired(view,"Harvest","Send","Client::SendToHost");
         Wired(view,"Harvest","Receive","ClientSession::Receive","Work::Grant","BodyView::Dispose");
@@ -113,7 +117,34 @@ class Audit
         var components=Calls(M(view,"BodyView","CopyMeshes")).OfType<GenericInstanceMethod>()
             .Where(x=>x.Name=="AddComponent").Select(x=>x.GenericArguments.Single().Name).ToHashSet();
         Check(components.SetEquals(new[]{"MeshFilter","MeshRenderer"}),"render-only components");
-        Check(!Methods(view).Values.SelectMany(Calls).Any(r=>r.Name is "Instantiate" or "AddGear" or "SendDropItem"),"extra spawn path");
+        Check(!Methods(view).Values.SelectMany(Calls).Any(r=>r.Name is "AddGear" or "SendDropItem"),"extra spawn path");
+        var prefabClones=Methods(view).Values.Where(d=>Calls(d).Any(r=>r.Name=="Instantiate")).ToArray();
+        Check(prefabClones.Length==1 && prefabClones[0].Name=="InstantiateHarvest","unexpected prefab clone");
+        Wired(view,"Harvest","NetworkStone","Harvest::Send");
+        Wired(view,"Harvest","KeepNativeHarvest","Object::get_name");
+        Wired(view,"Harvest","TakeInHands","AnimalsManager::SpawnAnimal","BaseAi::SetAiMode","WildlifeItem::PickupWildlifeItem");
+        Wired(view,"Harvest","FinishHand","Harvest::CleanHand","Harvest::Choice","Harvest::Send");
+        Wired(view,"Harvest","CleanHand","WildlifeItem::OnReleased","AnimalsManager::HandleRemove");
+        Wired(view,"Harvest","RabbitMessage","Harvest::ConsumeRabbit","Harvest::Give","Harvest::RabbitBody",
+            "GearItem::set_m_BodyHarvest","BodyHarvest::RefreshInternalReferences","BodyHarvest::InitializeResourcesAndConditions");
+        Wired(view,"Harvest","RabbitBody","GearItem::get_m_BodyHarvest","Component::GetComponent");
+        Wired(view,"InventoryRabbitHarvest","Prefix","Panel_Inventory::GetCurrentlySelectedItem","InventoryGridDataItem::get_m_GearItem");
+        Wired(view,"Harvest","BlockLocalCarcass","Harvest::Retired","ManagedAnimal::WildHook");
+        Wired(view,"GroundInteract","Prefix","Harvest::Eligible");
+        Wired(client,"PlayerManager_FindInteractiveObject","Postfix","Harvest::FindGround");
+        Wired(view,"Harvest","FindGround","RaycastHit::get_collider","Dictionary`2::TryGetValue");
+        Wired(view,"Harvest","Frame","Harvest::InteractionReleased");
+        Wired(view,"Harvest","RabbitFrame","Harvest::InteractionReleased");
+        Wired(view,"Harvest","InteractionReleased","InputSystemRewired::GetButton","InputSystemRewired::GetButtonUnpressed");
+        Check(!Methods(view).Values.SelectMany(Calls).Any(r=>r.DeclaringType.Name=="Input" && r.Name.StartsWith("GetMouseButton")),
+            "raw mouse polling");
+        Wired(client,"GearItem_Drop","Postfix","GearsSync::SendDropItem");
+        Wired(client,"GearsSync","HandleGearDropped","AssetManager::CreateLocalizedBogusGear");
+        Wired(view,"BodyView","InstantiateHarvest","Object::Instantiate");
+        var mode=Calls(M(view,"Harvest","TakeInHands")).Single(m=>m.Name=="SetAiMode").Parameters[0].ParameterType.Resolve();
+        Check(new[]{("Flee",4),("Stunned",20),("Dead",2)}.All(v=>(int)mode.Fields.Single(f=>f.Name==v.Item1).Constant==v.Item2),"AI wire mode");
+        Wired(view,"HandKill","Prefix","Harvest::FinishHand");
+        Wired(view,"HandRelease","Prefix","Harvest::FinishHand");
         foreach(var item in new[]{("NotifyDeath","BaseAi","EnterDead"),("NoLocalDeadUpdate","BaseAi","ProcessDead"),
             ("NoCarcassPickup","BaseAi","SpawnCarcassPickup"),("NoCarcassSite","BaseAi","MaybeSpawnCarcassSiteIfFarEnough"),
             ("NoPortableInteraction","WildlifeItemInteraction","PerformInteraction"),("NoWildlifePickup","WildlifeItem","PickupWildlifeItem"),
@@ -122,9 +153,10 @@ class Audit
             var attr=method.DeclaringType.CustomAttributes.Single(a=>a.AttributeType.Name=="HarmonyPatch");
             var type=(TypeReference)attr.ConstructorArguments[0].Value;
             Check(type.Name==item.Item2 && (string)attr.ConstructorArguments[1].Value==item.Item3 &&
-                type.Resolve().Methods.Count(d=>d.Name==item.Item3)==1 && Calls(method).Any(r=>r.Name=="Hook"),"Harmony target "+item);
+                type.Resolve().Methods.Count(d=>d.Name==item.Item3)==1 && Calls(method).Any(r=>r.Name is "Hook" or "BlockLocalCarcass"),"Harmony target "+item);
         }
         Wired(view,"NotifyDeath","Prefix","ClientSend::SendAnimalSync");
+        NativeAudit(view,client);
         Wired(server,"AnimalEntity","Damage","AnimalEntity::Death");
         Wired(server,"AnimalEntity","SetActive","AnimalEntity::Damage");
         Wired(server,"ServerHandle","ClientAnimalControlReply","AnimalEntity::Death");
@@ -138,5 +170,71 @@ class Audit
                 r.DeclaringType.Namespace.StartsWith("LiteNet") || r.DeclaringType.Namespace.StartsWith("Carcass"))).ToList();
         foreach(var member in resolve) Check(member.Resolve()!=null,"unresolved interop "+member);
         Console.WriteLine("IL GREEN: host/client dispatch, render, removal, controls, grants, 8 native guards/hooks and "+resolve.Count+" resolved member references");
+    }
+
+    static void CheckPrefix(ModuleDefinition mod,string type,string method,string hook,bool result)
+    {
+        var il=M(mod,type,method).Body.Instructions;
+        int ret=result?4:3;
+        Check(il[0].OpCode==OpCodes.Ldarg_0 && il[1].Operand is MethodReference call && call.Name==hook &&
+            il[2].OpCode==OpCodes.Brfalse && il[2].Operand==il[ret+1] &&
+            (!result || il[3].OpCode==OpCodes.Ldc_I4_0) && il[ret].OpCode==OpCodes.Ret,"stock branch "+type);
+    }
+
+    static void NativeAudit(ModuleDefinition view,ModuleDefinition client)
+    {
+        var enable=Calls(M(view,"Harvest","OpenNative")).Single(r=>r.Name=="Enable").Resolve();
+        var panel=enable.DeclaringType;
+        Check(panel.FullName=="Il2Cpp.Panel_BodyHarvest" && enable.Parameters.Select(p=>p.ParameterType.FullName)
+            .SequenceEqual(new[]{"System.Boolean","Il2Cpp.BodyHarvest","System.Boolean","Il2Cpp.ComingFromScreenCategory"}),"wrong native entry");
+        Wired(view,"Harvest","OpenNative","GameObject::SetActive","BodyView::InstantiateHarvest","BodyHarvest::RefreshInternalReferences","BodyHarvest::InitializeResourcesAndConditions","Panel_BodyHarvest::CanEnable",
+            "BodyHarvest::set_m_MeatAvailableKG","BodyHarvest::set_m_HideAvailableUnits","BodyHarvest::set_m_GutAvailableUnits");
+        Wired(view,"Harvest","ConfirmNative","Panel_BodyHarvest_MenuItem::get_HarvestAmount","Panel_BodyHarvest_MenuItem::get_HarvestUnits",
+            "Panel_BodyHarvest::GetSelectedTool","Species::Fits","Harvest::StartWork");
+        Wired(view,"Harvest","CloseNative","Harvest::Bound","Panel_BodyHarvest::ExitBodyHarvestPanel","Object::Destroy");
+        foreach(var name in new[]{"NativeConfirm","NativeEnable","NoArrowCollection","NoBodySuccess","InventoryRabbitHarvest"}) {
+            var prefix=M(view,name,"Prefix");
+            var attr=prefix.DeclaringType.CustomAttributes.Single(a=>a.AttributeType.Name=="HarmonyPatch");
+            var target=((TypeReference)attr.ConstructorArguments[0].Value).Resolve();
+            string method=(string)attr.ConstructorArguments[1].Value;
+            var signature=attr.ConstructorArguments.Count==3 ?
+                ((CustomAttributeArgument[])attr.ConstructorArguments[2].Value).Select(a=>((TypeReference)a.Value).FullName).ToArray():null;
+            var actual=target.Methods.Single(d=>d.Name==method && (signature==null || d.Parameters.Select(p=>p.ParameterType.FullName).SequenceEqual(signature)));
+            foreach(var p in prefix.Parameters) {
+                var type=p.Name=="__instance" ? (!actual.IsStatic?target:null) : actual.Parameters[int.Parse(p.Name.Substring(2))].ParameterType;
+                Check(type?.FullName==p.ParameterType.FullName,"prefix argument "+prefix);
+            }
+        }
+        var protectedNames=new HashSet<string>();
+        foreach(var guard in new[]{"NativeCancel","NativeQuarter","NoNativeEffects"}) {
+            var factory=M(view,guard,"TargetMethods");
+            Check(factory.DeclaringType.CustomAttributes.Any(a=>a.AttributeType.Name=="HarmonyPatch") &&
+                M(view,guard,"Prefix").Parameters.Single().ParameterType.FullName==panel.FullName,"panel patch "+guard);
+            foreach(var i in factory.Body.Instructions.Where(i=>i.OpCode==OpCodes.Ldstr)) {
+                string name=(string)i.Operand;
+                var d=panel.Methods.Single(m=>m.Name==name);
+                Check(d.IsPublic && !d.IsStatic && d.ReturnType.FullName=="System.Void" && protectedNames.Add(name),"unpatchable "+d);
+            }
+        }
+        Check(new[]{"OnBack","OnCancel","OnQuarter","StartQuarter","StartHarvest","HarvestSuccessful","QuarterSuccessful","ApplyWearToTool",
+            "TransferMeatFromCarcassToInventory","TransferHideFromCarcassToInventory","TransferGutFromCarcassToInventory",
+            "TransferGearFromCarcassToInventoryByWeight","SpawnQuarters","SpawnHideAndGutsAfterQuarter","MaybeGiveBonusItemsOnHarvest",
+            "InterruptQuarter","InterruptHarvest","AccelerateTimeOfDay"}.All(protectedNames.Contains),"unguarded local path");
+        Wired(view,"NativeConfirm","Prefix","Harvest::Guarded","Harvest::ConfirmNative");
+        Wired(view,"NoNativeEffects","Prefix","Harvest::Guarded");
+        var sites=M(view,"NoBodySites","TargetMethods").Body.Instructions.Where(i=>i.OpCode==OpCodes.Ldstr);
+        var bodyType=enable.Parameters[1].ParameterType.Resolve();
+        foreach(var i in sites) Check(bodyType.Methods.Single(d=>d.Name==(string)i.Operand) is {IsStatic:false,IsPublic:true},"body site "+i);
+        Wired(view,"NoBodySites","Prefix","Harvest::IsProxy","ManagedAnimal::Hook");
+        Wired(view,"NativeCancel","Prefix","Harvest::Bound","Harvest::Close");
+        Wired(client,"BodyHarvest_Awake","Postfix","Behaviour::set_enabled");
+        CheckPrefix(client,"SpawnRegion_Stun","Prefix","NetworkStone",true);
+        CheckPrefix(client,"BodyHarvest_Awake","Postfix","KeepNativeHarvest",false);
+        CheckPrefix(client,"BaseAiHook","Update","HeldPresentation",false);
+        Wired(client,"SpawnRegion_Stun","Prefix","BaseAi::set_m_CurrentHP");
+        Wired(client,"BaseAiHook","Update","BaseAi::get_m_CurrentHP","ClientSend::SendAnimalSync");
+        Check(!client.GetTypes().SelectMany(t=>t.CustomAttributes).Any(a=>a.AttributeType.Name=="HarmonyPatch" &&
+            a.ConstructorArguments.FirstOrDefault().Value is TypeReference target && target.FullName==panel.FullName),"stock panel conflict");
+        Console.WriteLine($"IL GREEN: native Enable overload, selection and tool getters, scoped confirm/cancel, {protectedNames.Count} instance callbacks and separate static CollectArrows guard");
     }
 }

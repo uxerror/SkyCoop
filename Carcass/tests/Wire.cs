@@ -89,6 +89,38 @@ class Wire : IDisposable
         w.Put(false); w.Put(hp); w.Put(0f); w.Put(0); w.Put(Vector3.Zero); w.Put(0f); w.Put(false);
         return w;
     }
+    void RabbitRace(SceneData scene)
+    {
+        var views=clients.Take(2).ToArray();
+        void Send(View v,Message msg) => v.Peer.Send(msg.Packet(Message.Request),DeliveryMethod.ReliableOrdered);
+        foreach(var choice in new[]{"release","kill"}) {
+            var a=Baseline.Animal(scene,"WILDLIFE_Rabbit");
+            a.m_Owner=peers[0].Id; a.m_Active=true;
+            var id=a.m_GUID;
+            Send(views[1],RabbitWireTest.Request("stone",id));
+            Pump(()=>views.All(v=>v.Removed.Contains(id) && v.Inbox.Any(m=>m.Op=="stunned" && m.Id==id)));
+            foreach(var v in views) {
+                var claim=RabbitWireTest.Request("claim",id);
+                claim.Token=v.Inbox.Last(m=>m.Id==id && m.Op=="stunned").Token;
+                Send(v,claim);
+            }
+            Pump(()=>views.Sum(v=>v.Inbox.Count(m=>m.Id==id && (m.Op=="held" || m.Op=="rabbit-denied")))==2);
+            var winner=views.Single(v=>v.Inbox.Any(m=>m.Id==id && m.Op=="held"));
+            var held=winner.Inbox.Last(m=>m.Id==id && m.Op=="held");
+            var loser=views.Single(v=>v!=winner);
+            Send(loser,RabbitWireTest.Reply(held,"kill"));
+            Pump(()=>loser.Inbox.Count(m=>m.Op=="rabbit-denied" && m.Id==id)==2);
+            Send(winner,RabbitWireTest.Reply(held,choice));
+            Send(winner,RabbitWireTest.Reply(held,"kill"));
+            Pump(()=>views.All(v=>v.Inbox.Any(m=>m.Id==id && m.Op=="escaped")) &&
+                winner.Inbox.Any(m=>m.Id==id && m.Op=="rabbit-denied"));
+            if(views.Sum(v=>v.Inbox.Count(m=>m.Id==id && m.Op=="carried"))!=(choice=="kill"?1:0) ||
+                scene.m_Animals.ContainsValue(a)!=(choice=="release") || views.Any(v=>v.State.Bodies.ContainsKey(id)) ||
+                clients[2].Inbox.Any(m=>m.Id==id)) throw new Exception("socket rabbit settlement");
+        }
+        Console.WriteLine("GREEN loopback: remote stone, contested live rabbit, foreign token use, release, single carry grant and duplicate kill");
+    }
+
     internal static void Run(string saves)
     {
         FilesManager.SetSavesFolder(saves);
@@ -96,6 +128,7 @@ class Wire : IDisposable
         var scene=s.m_ScenesData.GetSceneData("Fixture");
         using var wire=new Wire(s);
         wire.Join("Fixture"); wire.Join("Fixture"); wire.Join("Other");
+        wire.RabbitRace(scene);
         var a=Baseline.Animal(scene,"WILDLIFE_CougarA");
         a.m_Owner=wire.peers[0].Id;
         var clients=wire.clients;

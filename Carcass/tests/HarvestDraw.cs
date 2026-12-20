@@ -18,8 +18,11 @@ namespace UnityEngine
     static class Input
     {
         public static KeyCode? key;
+        public static bool shift,mouse,mouseUp;
+        public static bool GetMouseButton(int n)=>mouse;
+        public static bool GetMouseButtonUp(int n)=>mouseUp;
         public static bool GetKeyDown(KeyCode k)=>k==key;
-        public static bool GetKey(KeyCode k)=>k==key;
+        public static bool GetKey(KeyCode k)=>k==key || (shift && k==KeyCode.LeftShift);
     }
     static class Mathf
     {
@@ -43,7 +46,18 @@ namespace UnityEngine
         public string name;
         bool destroyed;
         public static implicit operator bool(Object o)=>o!=null && !o.destroyed;
-        public static void Destroy(Object o) { o.destroyed=true; }
+        public int GetInstanceID()=>GetHashCode();
+        public static void Destroy(Object o) {
+            o.destroyed=true;
+            if(o is GameObject go)
+                foreach(var child in go.transform.children) Destroy(child.gameObject);
+        }
+        public static GameObject Instantiate(GameObject prefab,Transform parent,bool world) {
+            var copy=new GameObject(prefab.name+"(Clone)");
+            copy.transform.SetParent(parent,world);
+            if(prefab.GetComponent<Il2Cpp.BodyHarvest>()) copy.AddComponent<Il2Cpp.BodyHarvest>();
+            return copy;
+        }
     }
     class Texture2D : Object
     {
@@ -156,8 +170,11 @@ namespace Carcass.ClientSide
             Tick(key);
             Paint();
         }
-        static int Main(string[] args)
+        internal static int ClientMain(string[] args)
         {
+            if(args.Contains("--meat")) return MeatTests(args[1]);
+            if(args.Contains("--ground")) return GroundProbe();
+            if(args.Contains("--native")) return NativeTests(args[1]);
             if(args.Contains("--input")) return InputTests();
             Install();
             Fixture();
