@@ -8,7 +8,7 @@ using static SkyCoopServer.DataStr;
 
 class Baseline
 {
-    internal static Server World()
+    internal static Server World(int slots = 3)
     {
         var s = (Server)FormatterServices.GetUninitializedObject(typeof(Server));
         s.m_Config = new ServerConfig { m_ExperienceMode = "Stalker", m_Seed = 17 };
@@ -16,7 +16,7 @@ class Baseline
         s.m_Instance = new NetManager(new EventBasedNetListener());
         s.m_ScenesData = new ScenesDataManager(s);
         s.m_PlayersData = new PlayersDataManager(s);
-        s.m_PlayersData.InitilizePlayers(3);
+        s.m_PlayersData.InitilizePlayers(slots);
         var scene = new SceneData { m_SceneName = "Fixture" };
         s.m_ScenesData.m_LoadedScenes.Add("Fixture", scene);
         var spawner = new SpawnRegionInstance { m_Data = new SpawnRegionData { GUID = "region", ChanceActive=100 } };

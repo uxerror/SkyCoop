@@ -1,8 +1,44 @@
-# SkyCoop Reborn — UX Edition · Test 3.3 for The Long Dark 2.61 (Steam)
+# SkyCoop Reborn — UX Edition · Test 3.5 for The Long Dark 2.61 (Steam)
 
-The experimental overlay built into `dist/carcass/` targets the pinned RebornV1 client and Infinity save-fixed server. Use the same five Test 3.3 DLLs on the host and every client. The deployment includes a SHA-256 manifest. Back up your game and server saves, and use a disposable test world with trusted peers. The offline checks exercise the patched server and client code. Live Unity behavior and Windows installer GUI behavior require playtesting.
+The experimental overlay built into `dist/carcass/` targets the pinned RebornV1 client and Infinity save-fixed server. Use the same five Test 3.5 DLLs on the host and every client. The deployment includes a SHA-256 manifest. Back up your game and server saves, and use a disposable test world with trusted peers. The offline checks exercise the patched server and client code. Live Unity behavior and Windows installer GUI behavior require playtesting.
 
-**Known issue:** Rabbit pickup may require a second click. No fix is available yet in Test 3.3.
+**Known issue:** Rabbit pickup may require a second click.
+
+## Known playtest limitations
+
+- If the host clock is unavailable during scene loading, placed lights may stay dark until the next scene refresh. A stale update may leave an unlit model after pickup.
+- In long-running worlds, clock rounding can skew fuel use. Above 1,048,576 game hours, pickup of a placed burning lamp can fail. Dropping an unlit lamp may reset a fractional fuel debit.
+
+## Placed storm lantern · Test 3.5
+
+Placing a burning `GEAR_KeroseneLampB` beside a wall gives the placer and other players in that scene a warm point light. Each dropped GUID has its own expiry. Another player can pick up the lamp with its remaining fuel. A scene snapshot can arrive before the first clock packet or before the world model is available. The client waits for server time and retries a missing placed model through the stock gear factory. Re-entering the scene uses the same expiry saved at placement.
+
+**Why the light disappeared.** In the pinned client, the `GearItem.Drop` and `PlayerManager.PlaceMeshInWorld` postfixes converge on `GearsSync.SendDropItem`. Its IL calls `gear.Serialize(false)`, serializes the proxy, sends packet 21 and destroys the local single item. The server allocates the GUID, stores the full JSON and sends a smaller `GearDataVisual` to the scene, including the placer. On replay, `CreateLocalizedBogusGear(string, out string, float, float, int, float, Transform)` instantiates the world prefab, then strips root components including the kerosene lamp. Newly registered and already registered GUIDs both receive style and finish time. Stock code gives the lamp neither a burn deadline nor a replacement light. This accounts for the shared symptom in `placement.log`. Native callback order in that session was not logged.
+
+**Time and fuel.** In the pinned IL, a flare or torch finishes at `m_LastServerTime + (GetModifiedBurnLifetimeMinutes() - m_ElapsedBurnMinutes) / 60`. Their deserialization hooks convert elapsed hours back to minutes. Packet 77 carries elapsed game hours separately from normalized time of day. The stock timeline advances by 1/300 game hour per ordinary real second and also sends its elapsed hours after time skips. The lamp reads the saved `m_CurrentFuelLitersProxy` and the item's `GetModifiedFuelBurnLitersPerHour()`. Both expose `ItemLiquidVolume.m_Units` as a signed 64-bit quantity. Dividing those quantities gives game hours directly. The calculation assumes the modified rate sampled at placement for the ground interval. It applies to finite fuel and a positive rate.
+
+| Stock path | Lamp-specific behavior |
+|---|---|
+| Held item to placement or drop | A burning lamp can switch off during placement unequip. Only the exact item sampled during that stow or captured in the current drop can carry its burning state into serialization. Independent off and pause callbacks invalidate the sample. The final check reads current fuel, pause and extinguish state again. |
+| Client deposit, packet 21 | The client adds the measured rate and any fractional debit to the nested lamp JSON, keeps the native fuel and switch fields, and sends style `0x3501` with a duration. Unsupported item shapes, fuel quantities or rates use ordinary gear serialization. |
+| Host insertion and save | The host checks the peer, drop permission and cooking flags. It opens the actual nested gear JSON and requires a positive bounded fuel quantity and rate, a debit in [0, 1), and an exact match to the duration in wire precision. It saves the full proxy, stock drop time and the first representable clock reading at or after expiry with style `0x3512`. |
+| Observer | A tagged visual includes its source scene, start time and interval validity. A decoded visual and its factory retries belong to one scene entry. Removal retires its GUID. Fresh snapshots reuse one render-only point light per root at the authored indoor anchor. Server time controls that light through time skips and expiry. |
+| Authorized pickup, packet 22 | The host subtracts elapsed hours times the saved rate before rounding. It sends a stowed, settled item with style `0x3513`. A positive remainder takes at least one native unit, and the fractional debit follows the live inventory item into its next placement. The picker checks the receiving lamp, rebases its native clock, restores the switch state and reconciles native catch-up. If rebasing fails, the settled proxy can deserialize stowed. |
+
+The host still relies on the peer for inventory ownership and its modified rate. The protocol accepts up to 16 billion native units for either quantity, up to 168 game hours per interval, and host hours from 0 through 1,048,576. These are admission limits. The client always obtains the rate from the game. At large world ages where an ordinary one-second tick rounds to zero, the host accumulates those ticks until its stock float clock can advance. Scene saves retain the start and the fuel calculation inputs. A server restart can discard less than one clock step of unreported tick time.
+
+A recognized lamp with a bad saved interval or unusable host clock returns a failed pickup and stays in the scene with its original JSON. Bounded earlier Test 3.5 rows (`0x3502`) settle against their saved start and finish. Untagged and unknown-style lamps retain the stock pickup path. Use the corrected five DLLs together for the tagged scene trailer and pickup format.
+
+**Live check.** In a dark interior, place one lit and one unlit lamp close to a wall. Compare the pool of light on the wall for the placer, a guest and a late joiner. Leave and return, accelerate game time, and have the guest pick up and reposition the lit lamp. Compare the inventory fuel reading and the final extinction time. Also check plain inventory drop, cancelled preview and a guest disconnect. Client and host logs use the Russian prefix `Фонарь на земле`. Match the GUID across the visual, host pickup and removal lines. The process limits are 96 client and 64 server transition records. Unity rendering, native serialization and pickup animation timing still require this playtest.
+
+
+## Held storm lantern
+
+Test 3.4 attaches a single render-only storm lantern to each remote holder. The installed `GEAR_KeroseneLampB` world model has a top knob. The client adds a bent carrying bail to the copied static mesh, using its metal material and the measured carrying height. The glass, shell and bail inherit the prefab's 1.25 scale. Each avatar's final animation update places the center of the bail's grip between the curled middle-finger bones and holds the lamp upright. Models with an authored handle use its measured crest, with mesh bounds available for CPU-stripped geometry.
+
+The owner samples the held game's lamp switch, fuel, pause, extinguish, unequip and death state. The existing reliable-ordered held-gear packet carries variant 1 for a burning lamp and 0 for an unlit lamp. It sends on changes and refreshes every three seconds while the lantern is held. The server checks the connected peer, slot, gameplay state and scene. It forwards the state to other players in that scene and includes it in the existing scene-entry gear snapshot. Switching gear, death, scene departure and disconnect clear the relevant presentation. The host's player uses the same client path as a guest.
+
+On each observer, the lit variant enables a warm Unity point light at the glass and switches to the prefab's lit glass when available. The remote presentation uses mesh components and a light. The owning player's native lantern manages first-person lighting, fuel and heat.
 
 ## Controls
 
@@ -13,7 +49,7 @@ The experimental overlay built into `dist/carcass/` targets the pinned RebornV1 
 
 ## Rabbit ownership and saves
 
-The rabbit commands use the existing reliable ordered carcass packet IDs. All participants must use **Test 3.3**. The server validates connection, player slot, scene, gameplay state, species and active live animal. It accepts a stone report within 35 m. The client supplies the stone collision and the host cannot independently raycast the Unity world. The player holding simulation ownership and the player who hit or picked up the rabbit may differ.
+The rabbit commands use the existing reliable ordered carcass packet IDs. All participants must use **Test 3.5**. The server validates connection, player slot, scene, gameplay state, species and active live animal. It accepts a stone report within 35 m. The client supplies the stone collision and the host cannot independently raycast the Unity world. The player holding simulation ownership and the player who hit or picked up the rabbit may differ.
 
 At stun the host removes the old wildlife identity from all clients. It retains one healthy animal with a fresh GUID, its original HP and spawn region in the scene save. Ordinary updates, damage and population despawn are suspended briefly. Clients display a grounded mesh taken from the live rabbit prefab. A save/load during this interval recovers a live animal. An old controller packet for the retired GUID cannot overwrite it.
 
@@ -32,7 +68,7 @@ Each ground view has a Gear-layer collider and a game SimpleInteraction. The sto
 ## Native panel limits
 
 - The panel presents meat by weight and hide/guts by count. Four wire units equal exactly 1 kg. A weight that does not equal an integer multiple of 0.25 kg, an empty request, or a request exceeding stock must be corrected before starting. The server independently validates the quantities.
-- The panel's vanilla estimates reflect game harvesting rules. Test 3.3 uses the host timer below. World time runs normally. Quartering, accelerated time, harvesting timelines, skill XP, fat, arrow recovery, bonus drops and partial vanilla payouts are disabled for the managed selection. Freezing and decay are outside the shared stock model.
+- The panel's vanilla estimates reflect game harvesting rules. The panel uses the host timer below. World time runs normally. Quartering, accelerated time, harvesting timelines, skill XP, fat, arrow recovery, bonus drops and partial vanilla payouts are disabled for the managed selection. Freezing and decay are outside the shared stock model.
 - The client keeps the exact tool chosen in the panel, including an optional tool used for meat. The bitmap route keeps the blade it chose at the start. Dropping the tool before `finish` cancels the job. After `finish`, a matching `grant` charges the same live tool even on the ground or after selecting another tool. The client consumes the grant before applying wear. A replay has no effect. Denial and pre-finish cancellation give no items and cost no condition or calories.
 - Before adding the first item, the client makes one wear call and checks that the tool lost HP or became worn out. The existing positive-rate formula is `m_HPDecreasePerHourUse × host seconds / 60`. Other tools use `DegradeOnUse`. Hands carry no wear charge. A destroyed or already worn-out tool, or a tool that lost its original harvesting component, forfeits the local payout. If wear throws, destroys the object before condition can be read, or leaves its condition unchanged, the client also withholds items and calories. Wear already applied can be lost. There is no substitute tool or second attempt.
 - Tool possession and condition remain a client trust boundary. Requests carry quantities. The host checks stock and the reservation, and relies on the client to validate tool identity and apply wear. The host has already saved the debit when the grant arrives. It cannot refund failed local settlement or repair a partial inventory insertion.
@@ -83,6 +119,26 @@ python test.py
 
 The output contains five DLLs and a manifest. The test rebuilds in two directories, checks exact file hashes, resolves wrapper references with Cecil and compares the modified methods against the installed binaries. The default tests exchange byte packets in one process. Run `python test.py --loopback` for additional tests that bind IPv4 localhost and race two clients on the production LiteNetLib endpoints.
 
+For the placed-lamp regression, the same harness builds the selected source tree and runs its placement encoder, gear and pickup packet handlers, native pickup call site and production server in memory. It uses a real scene file and distinct observer views. Native objects and rendering use test doubles. A behavior failure returns 42. The parent host can add `--loopback` for the IPv4 transport run.
+
+```sh
+python test.py --ground-lamp /path/to/Test-3.4
+python test.py --ground-lamp .
+python test.py --ground-lamp . --loopback
+```
+
+For the held-lantern regression, run the current harness against either source tree. It rebuilds that tree with the local pinned DLLs. A failing behavioral check returns a nonzero exit code.
+
+```sh
+python test.py --lantern /path/to/Test-3.3
+python test.py --lantern .
+python test.py --lantern . --loopback
+```
+
+The focused test executes the selected client's held-gear polling branch, encoder and decoder with native game objects supplied by a test rig. The default transport delivers bytes in memory through the deployed server dispatcher, scene broadcast, scene-entry snapshot and disconnect handlers. It tests fresh and reused replacement IDs. The loopback option uses the original LiteNetLib DLL on IPv4 localhost and reports the accepted peer and player slot for each join. Both transports dispatch through the retired server peer and check the replacement's gear and any vacated slot. The affine rig exercises readable and CPU-stripped mesh data, including the measured static shell and glass. The lifecycle checks cover ordered scene entry, recovery during a continuous equip and harvesting cleanup after a lantern failure. After six quick attempts, construction retries once every three minutes. A failed hand pose retries on the same schedule using the registered visual.
+
+**Unity playtest (pending).** In a dark interior, have the host hold the installed unlit lamp while a guest watches the grip. Inspect both feet of the metal bail where they meet the cap. Light the lamp and walk, crouch and turn beside a wall. Watch whether the curled fingers stay in contact with the grip throughout the animation. Check the bail material, unlit and lit glass, light on the wall and the owner's first-person view. Swap roles, light both lamps and extinguish one. Have a third player enter the scene while the other lamp burns. Repeat with fuel exhaustion, stow, gear switch, death, scene change and a disconnect followed by slot reuse. Inspect the dropped lamp and a held torch as controls.
+
 The focused rabbit regressions exercise the production packet handlers with inventory and hand doubles. After building, run these commands from `Carcass/` to check the current client and built server. The focused checks return exit code 42 on behavioral failures and 0 on success.
 
 ```sh
@@ -122,6 +178,6 @@ Unity prefab data and inventory instantiation are simulated. The fixture checks 
 | Partial harvest and competing menus | Two clients, native rows, bitmap fallback, one lease, tool identity, wear, cancellation and atomic partial debit | Choose 0.25 kg, then 1.25 kg and hide with a blade. Have the other player reserve the same body. Compare both balances and tool condition. |
 | Lifecycle, saves and other species | 17 variants, 7 resource groups, rebind to vanilla inventory, dropped/destroyed tool, failed send, scene/player replacement, exhausted bodies, Infinity and legacy saves | Interrupt with a popup, movement, scene change or disconnect. Check walking, camera, chat, stone use, ptarmigan down, cougar claws and single-player harvesting. |
 
-**In-game risks.** Physics selection layers, rabbit mesh pose, first-person animations and native release cleanup, gear drop/restore serialization, corpse prefab composition, native panel entry and overlay timing depend on the running game. Tests use substitutes at the Unity/IL2CPP boundary. The native method bodies and asset bundles are absent here. Optional species may need the bitmap fallback if their metadata or geometry differs. A shooter already aiming at an unrelated target should retain the game's normal input behavior.
+**In-game risks.** Physics selection layers, rabbit mesh pose, first-person animations and native release cleanup, gear drop/restore serialization, corpse prefab composition, native panel entry and overlay timing depend on the running game. Tests use substitutes at the Unity/IL2CPP boundary. The game-native method bodies and world prefab bundles require a game installation. Optional species may need the bitmap fallback if their metadata or geometry differs. A shooter already aiming at an unrelated target should retain the game's normal input behavior.
 
 For failures, record scene, species, ownership, action, quantities and tool. The first 80 `Carcass input` transition samples include frame, body/action, mode, controller, inspect, chat and overlay state. Look for `rabbit/claim`, `rabbit/held`, `rabbit/kill`, `rabbit/carried`, `native/interact`, `native/check`, `native/bound` or `native/unavailable` in the matching host and client logs. The native check records the actual target, initialization, condition, resources, host stock and CanEnable result.

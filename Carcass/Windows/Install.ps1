@@ -52,7 +52,7 @@ function ConfirmUpgrade {
   }elseif($n -like 'Mods/SkyCoop*.dll'){$ver=VersionText "$game/$n"}
   if($ver){"$n  (v$ver)"}else{$n}
  }
- $msg="Game folder: $game`n`nExisting loader, mod or library files found:`n"+($details -join "`n")+"`n`nMove all listed files and directories out of the active installation and install MelonLoader 0.7.4 + SkyCoop Reborn — UX Edition (unofficial fork uxerror/SkyCoop, ux-v1.0.0-test.3.3)?`n`n$saveWarning`n`nListed components will be moved to:`n$backup`n`nShared libraries may be used by other mods. Review the list, especially version.dll and winhttp.dll. Choose No to exit without changes."
+ $msg="Game folder: $game`n`nExisting loader, mod or library files found:`n"+($details -join "`n")+"`n`nMove all listed files and directories out of the active installation and install MelonLoader 0.7.4 + SkyCoop Reborn — UX Edition (unofficial fork uxerror/SkyCoop, ux-v1.0.0-test.3.5)?`n`n$saveWarning`n`nListed components will be moved to:`n$backup`n`nShared libraries may be used by other mods. Review the list, especially version.dll and winhttp.dll. Choose No to exit without changes."
  Write-Host $msg
  if($env:OS -eq 'Windows_NT'){
   Add-Type -AssemblyName System.Windows.Forms
@@ -66,7 +66,7 @@ $old=@(Inventory)
 $backup=Join-Path $game ('SkyCoop-Backup-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6))
 $saveWarning='Experimental build: saves may be corrupted. Back up your game and server saves before installing and playing.'
 if($old.Count -and !(ConfirmUpgrade)){Write-Host 'Cancelled. Game files have not been changed.';exit 0}
-Write-Host "SkyCoop Reborn — UX Edition (unofficial fork uxerror/SkyCoop, ux-v1.0.0-test.3.3) -> $game"
+Write-Host "SkyCoop Reborn — UX Edition (unofficial fork uxerror/SkyCoop, ux-v1.0.0-test.3.5) -> $game"
 Write-Warning $saveWarning
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $stage="$tmp/files"
@@ -87,15 +87,15 @@ try {
  [void][IO.Directory]::CreateDirectory("$stage/UserLibs")
  Fetch 'https://github.com/LavaGang/MelonLoader/releases/download/v0.7.4/MelonLoader.x64.zip' "$tmp/ml.zip" '1cf09689e87b3cd152c64bc6a158f115b7b3492e596cd9ca6a4f6bbfe9d1a03a'
  Fetch 'https://github.com/Filigrani/SkyCoop/releases/download/RebornV1/SkyCoopRebornPublicBeta1.zip' "$tmp/sky.zip" 'd615990de9f174a4a79c3775e0af555af6a4f5065c40dac4f06ee0d8ac04846b'
- $forkZip="$tmp/SkyCoop-uxerror-test3.3.zip"
- $localFork="$PSScriptRoot/SkyCoop-uxerror-test3.3.zip"
- $forkHash='b51d311bbd723825295c424f2f6d8a33b4561547b427a8daeea8d7637dcd2967'
+ $forkZip="$tmp/SkyCoop-uxerror-test3.5.zip"
+ $localFork="$PSScriptRoot/SkyCoop-uxerror-test3.5.zip"
+ $forkHash='892433528ad4f0d777c41e3c48c260406971dd19768e97cc6e94565338ec9d38'
  if([IO.File]::Exists($localFork)){
   Write-Host "Local fork archive: $localFork"
   [IO.File]::Copy($localFork,$forkZip)
   if((Get-FileHash -LiteralPath $forkZip -Algorithm SHA256).Hash -ne $forkHash){throw "Checksum mismatch: $localFork"}
  }else{
-  Fetch 'https://github.com/uxerror/SkyCoop/releases/download/ux-v1.0.0-test.3.3/SkyCoop-uxerror-test3.3.zip' $forkZip $forkHash
+  Fetch 'https://github.com/uxerror/SkyCoop/releases/download/ux-v1.0.0-test.3.5/SkyCoop-uxerror-test3.5.zip' $forkZip $forkHash
  }
  [IO.Compression.ZipFile]::ExtractToDirectory("$tmp/ml.zip",$stage)
  [IO.Compression.ZipFile]::ExtractToDirectory("$tmp/sky.zip","$stage/Mods")

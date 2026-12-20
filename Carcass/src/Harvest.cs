@@ -127,8 +127,13 @@ namespace Carcass.ClientSide
             Views.Clear();
             Retry.Clear();
         }
+        static partial void ResetLanterns();
+        static partial void ResetGroundLamps();
+        static partial void EnterGroundScene(string scene);
         public static void Reset()
         {
+            try { ResetGroundLamps(); } catch(Exception e) { Log(e); }
+            try { ResetLanterns(); } catch(Exception e) { Log(e); }
             try { ClearRabbits(); Close("reset"); ClearViews(); } catch(Exception e) { Log(e); }
             submitted.Clear();
             session=null; notice=null;
@@ -137,6 +142,7 @@ namespace Carcass.ClientSide
         public static void Enter(string scene)
         {
             Reset();
+            EnterGroundScene(scene);
             if (ready && !string.IsNullOrEmpty(scene) && scene!="Empty" && !scene.StartsWith("Menu")) session=new ClientSession(scene);
         }
         public static bool Receive(int type, NetDataReader reader)

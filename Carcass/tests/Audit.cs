@@ -70,9 +70,13 @@ class Audit
         using var rules=Read("UserLibs/Carcass.Server.dll");
         Compare(game+"/Mods/SkyCoopServer.dll",server,"SceneData::Save","SceneData::Load","AnimalEntity::Death",
             "AnimalEntity::Update","AnimalEntity::CanDespawn","AnimalEntity::Damage","ScenesDataManager::SendAllGears","Server::Update","Server::ExecutePacketEvent",
+            "ServerHandle::ClientSendGear","ServerHandle::ClientPickUpGear","ServerSend::SendGearVisual","Timeline::UpdateEverySecond","ServerHandle::ClientHoldingGear","PlayersDataManager::PlayerChangeGear","PlayerData::SetGameplayState",
             "PlayersDataManager::PlayerChangeScene","PlayersDataManager::OnPlayerDisconnect");
         Compare(game+"/Mods/SkyCoopClient.dll",client,"PlayerManager_FindInteractiveObject::Postfix","BaseAiHook::Update","SpawnRegion_Stun::Prefix","BodyHarvest_Awake::Postfix","Client::ExecutePacketEvent","ModMain::OnGUI","ModMain::OnUpdate",
-            "ModMain::OnInitializeMelon","ModMain::OnApplicationQuit","PlayersManager::GetCurrentAction","Minimalizer::OnStartedLoading","Client::Dispose","ClientSend::SendNewScene");
+            "ModMain::OnInitializeMelon","ModMain::OnApplicationQuit","PlayersManager::GetCurrentAction","Minimalizer::OnStartedLoading","Client::Dispose","ClientSend::SendNewScene",
+            "GearItem_Drop::Prefix","GearItem_Drop::Postfix","PlayerManager_PlaceMeshInWorld::Prefix","PlayerManager_PlaceMeshInWorld::Postfix",
+            "GearsSync::SendDropItem","GearsSync::HandleGearDropped","GearsSync::HandleGearRemove","GearsSync::ProcessGearPickUpQueue","ClientHandle::ServerUpdateInGameTime","ClientHandle::ClientSendGear",
+            "NetworkPlayer::LoadEquipment","NetworkPlayer::SetGear","NetworkPlayer::SetVisibile","NetworkPlayer::LateUpdate","PlayersManager::UpdateLocalPlayer");
         Dispatch(server,"SkyCoopServer.Server",4); Dispatch(client,"SkyCoop.Client",2);
         Wired(client,"ModMain","OnGUI","Harvest::Draw");
         Wired(client,"ModMain","OnUpdate","Harvest::Update","LiteNetManager::PollEvents","Server::Update");
@@ -156,6 +160,7 @@ class Audit
                 type.Resolve().Methods.Count(d=>d.Name==item.Item3)==1 && Calls(method).Any(r=>r.Name is "Hook" or "BlockLocalCarcass"),"Harmony target "+item);
         }
         Wired(view,"NotifyDeath","Prefix","ClientSend::SendAnimalSync");
+        GroundAudit(view,client,server);
         NativeAudit(view,client);
         Wired(server,"AnimalEntity","Damage","AnimalEntity::Death");
         Wired(server,"AnimalEntity","SetActive","AnimalEntity::Damage");
@@ -170,6 +175,59 @@ class Audit
                 r.DeclaringType.Namespace.StartsWith("LiteNet") || r.DeclaringType.Namespace.StartsWith("Carcass"))).ToList();
         foreach(var member in resolve) Check(member.Resolve()!=null,"unresolved interop "+member);
         Console.WriteLine("IL GREEN: host/client dispatch, render, removal, controls, grants, 8 native guards/hooks and "+resolve.Count+" resolved member references");
+    }
+
+    static void GroundAudit(ModuleDefinition view,ModuleDefinition client,ModuleDefinition server)
+    {
+        foreach(var mod in new[]{client,server})
+            foreach(var m in Methods(mod).Values.Where(d=>Calls(d).Any(r=>r.DeclaringType.Namespace.StartsWith("Carcass")))) {
+                foreach(var i in m.Body.Instructions.Where(i=>i.OpCode.OperandType is OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget))
+                    Check(i.Operand is Instruction dest && m.Body.Instructions.Contains(dest),"broken branch in "+m.FullName);
+                foreach(var targets in m.Body.Instructions.Select(i=>i.Operand).OfType<Instruction[]>())
+                    Check(targets.All(m.Body.Instructions.Contains),"broken switch in "+m.FullName);
+                foreach(var r in Calls(m).Where(r=>r.DeclaringType.Namespace.StartsWith("Carcass")))
+                    Check(r.Resolve()?.FullName==r.FullName,"unresolved injected signature "+r);
+            }
+        var place=M(client,"PlayerManager_PlaceMeshInWorld","Prefix");
+        var drop=M(client,"GearItem_Drop","Prefix");
+        var capture=Calls(place).Single(r=>r.Name=="CaptureGroundDrop");
+        Check(capture.Parameters.Single().ParameterType.FullName=="Il2Cpp.GearItem" &&
+            Calls(drop).Any(r=>r.FullName==capture.FullName),"placement capture signatures");
+        var replay=M(client,"GearsSync","HandleGearDropped").Body.Instructions;
+        foreach(var finish in replay.Where(i=>i.OpCode==OpCodes.Stfld && i.Operand is FieldReference f && f.Name=="m_FinishProcessAt")) {
+            Check(finish.Next.OpCode==OpCodes.Ldloc_0 && finish.Next.Next.OpCode==OpCodes.Ldarg_0 &&
+                finish.Next.Next.Next.Operand is MethodReference hook && hook.Name=="ApplyGroundLamp","new/existing bogus instance");
+        }
+        Wired(client,"ClientSend","SendGear","ClientSend::SendToHost");
+        Wired(client,"ClientHandle","ClientSendGear","Packet::GetGearVisual","Harvest::ReadGroundScene","GearsSync::HandleGearDropped");
+        Wired(view,"Harvest","Reset","Harvest::ResetGroundLamps");
+        Wired(view,"Harvest","PrepareGroundDrop","KeroseneLampItem::GetModifiedFuelBurnLitersPerHour",
+            "KeroseneLampItemSaveDataProxy::get_m_CurrentFuelLitersProxy");
+        Wired(view,"Harvest","SettleGroundLamp","Harvest::PickupHours","Harvest::LampOf","GearItemSaveDataProxy::set_m_KeroseneLampItemSerialized");
+        Wired(view,"Harvest","PickupHours","KeroseneLampItem::Serialize","TimeOfDay::GetHoursPlayedNotPaused");
+        var add=Calls(M(view,"GroundLampScene","Apply")).OfType<GenericInstanceMethod>()
+            .Where(r=>r.Name=="AddComponent").ToList();
+        Check(add.Count==1 && add[0].GenericArguments[0].FullName=="UnityEngine.Light","ground component set");
+        var manager=place.Parameters[0].ParameterType.Resolve();
+        foreach(var (guard,target) in new[]{("LampPlacementUnequip","UnequipItemInHandsForPlacement"),
+            ("LampDropFromHands","DropLitItemInHand"),("LampPlacementCancel","CancelPlaceMesh"),("LampPlacementExit","ExitMeshPlacement")}) {
+            var a=view.GetTypes().Single(t=>t.Name==guard).CustomAttributes.Single(a=>a.AttributeType.Name=="HarmonyPatch");
+            Check(((TypeReference)a.ConstructorArguments[0].Value).FullName==manager.FullName &&
+                (string)a.ConstructorArguments[1].Value==target && manager.Methods.Single(m=>m.Name==target).HasThis,
+                "ground Harmony target "+guard);
+        }
+        var starts=manager.Methods.Where(m=>m.Name=="StartPlaceMesh").ToList();
+        Check(starts.Count==2 && starts.All(m=>m.IsPublic && m.HasThis && m.ReturnType.FullName=="System.Boolean" &&
+            m.Parameters[0].ParameterType.FullName=="UnityEngine.GameObject"),"StartPlaceMesh overloads");
+        Wired(server,"ServerHandle","ClientPickUpGear","Rules::CurrentGearSender","Rules::SendGroundPickup","ScenesDataManager::RemoveGear");
+        var outcome=M(server,"ServerHandle","ClientPickUpGear").Body.Instructions.Single(i=>
+            i.Operand is MethodReference r && r.Name=="SendGroundPickup").Next;
+        Check(outcome.OpCode==OpCodes.Switch && outcome.Operand is Instruction[] arms && arms.Length==2 &&
+            arms[0].OpCode==OpCodes.Ldstr && arms[1].Previous.Operand is MethodReference send &&
+            send.Name=="SendPickUpGear" && outcome.Next.OpCode==OpCodes.Ret,"stock, granted and refused pickup continuations");
+        Wired(server,"Timeline","UpdateEverySecond","Rules::AdvanceGroundClock");
+        Wired(server,"ScenesDataManager","SendAllGears","Rules::SendScopedVisual");
+        Console.WriteLine("GREEN ground IL signatures, both replay branches, clock/serializer hooks, point-light-only component set");
     }
 
     static void CheckPrefix(ModuleDefinition mod,string type,string method,string hook,bool result)

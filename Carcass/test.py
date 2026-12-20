@@ -27,12 +27,81 @@ def variants():
     assert len(names)==17,names
     return sorted(names)
 
-def regression_exe(prod):
+def regression_exe(prod, lantern_cleanup=False):
     files=['tests/'+s+'.cs' for s in ('Regression','Ux31','Wire','Baseline','HarvestDraw',
                                      'HarvestInput','HarvestEnvironment','HarvestAssets','Meat','NativePanel','RabbitSettlements','RabbitInteraction')]
     files.extend(prod/'src'/(s+'.cs') for s in ('Harvest','BodyView','NativeHarvest','RabbitClient','HarvestMenu','BitmapCard'))
+    if lantern_cleanup:
+        files.append('tests/LanternCleanup.cs')
     return compile_cs('Regression',files,[B/SV,NET,B/'Carcass.Server.dll',B/'Carcass.Shared.dll'],
                       main='Carcass.ClientSide.Harvest')
+
+def lantern_probe(out, prod, loopback=False):
+    catalog=json.loads((G/'tld_Data/StreamingAssets/aa/catalog.json').read_bytes())
+    assert 'Assets/Prefabs/Gear/LightSources/GEAR_KeroseneLampB.prefab' in catalog['m_InternalIds']
+    for dll in [*out.glob('*/*.dll'), NET, G/'UserLibs/Mono.Nat.dll', CECIL]:
+        copy(dll,B/dll.name)
+    probe=compile_cs('LanternProbe',['tests/LanternProbe.cs','tests/LanternBinding.cs','tests/Baseline.cs'],
+                     [B/SV, NET, CECIL],main='LanternProbe')
+    args=[RT,probe,B/CL,B/'Carcass.Client.dll']
+    files=['tests/LanternRig.cs','tests/LanternSender.cs']
+    visual=prod/'src/Lantern.cs'
+    if visual.exists():
+        files.extend([visual,'tests/LanternViewTest.cs','tests/LanternLoopback.cs','tests/LanternMemory.cs','tests/Baseline.cs'])
+        regression_exe(prod,lantern_cleanup=True)
+    rig=compile_cs('LanternRig',files,[B/SV,B/'Carcass.Shared.dll',NET],
+                   main='LanternViewTest' if visual.exists() else 'LanternSender')
+    with tempfile.TemporaryDirectory(dir=B) as scratch:
+        bound=Path(scratch)/rig.name
+        args.extend([rig,bound])
+        if visual.exists():
+            args.extend([NET,bound.parent/NET.name])
+        result=sp.run(args,cwd=B,timeout=120)
+        if not bound.is_file():
+            raise RuntimeError('failed to bind production held-gear IL')
+        copy(bound,rig)
+        if not visual.exists():
+            old=sp.run([RT,rig],cwd=B,timeout=120)
+            return result.returncode or old.returncode
+        for dep in [B/'LanternRig.runtimeconfig.json',B/SV,B/'Carcass.Server.dll',B/'Carcass.Shared.dll',B/'Mono.Nat.dll']:
+            copy(dep,bound.parent/dep.name)
+        codes=[result.returncode]
+        for mode in ('--memory','--memory-fresh'):
+            codes.append(sp.run([RT,bound,mode],cwd=B,timeout=120).returncode)
+    codes.append(sp.run([RT,rig],cwd=B,timeout=120).returncode)
+    if loopback:
+        codes.append(sp.run([RT,rig,'--loopback'],cwd=B,timeout=120).returncode)
+    return int(any(codes))
+
+def lantern_source(prod, loopback=False, probe=lantern_probe):
+    # Build exactly the selected production sources with this workspace's pinned inputs.
+    with tempfile.TemporaryDirectory(dir=B) as scratch:
+        clean=Path(scratch)
+        for path in [prod/'build.py', prod/'toolchain.py', *(prod/'src').glob('*.cs')]:
+            copy(path,clean/path.relative_to(prod))
+        sp.run([sys.executable,clean/'build.py'],check=True,cwd=clean)
+        return probe(clean/'dist/carcass',prod,loopback)
+
+def ground_probe(out, prod, loopback=False):
+    for dll in [*out.glob('*/*.dll'), NET, G/'UserLibs/Mono.Nat.dll', CECIL]:
+        copy(dll,B/dll.name)
+    files=['tests/GroundLampTest.cs','tests/GroundLampRig.cs','tests/Baseline.cs','tests/LanternMemory.cs']
+    visual=prod/'src/GroundLamp.cs'
+    if visual.exists():
+        files.append(visual)
+    rig=compile_cs('GroundLampTest',files,[B/SV,B/'Carcass.Shared.dll',NET],main='GroundLampTest')
+    binder=compile_cs('GroundLampBinding',['tests/GroundLampBinding.cs','tests/LanternBinding.cs'],[CECIL])
+    with tempfile.TemporaryDirectory(dir=B) as scratch:
+        tmp=Path(scratch)
+        bound=tmp/rig.name
+        run(RT,binder,B/CL,rig,bound,NET,tmp/NET.name)
+        for dep in [B/'GroundLampTest.runtimeconfig.json',B/SV,B/'Carcass.Server.dll',B/'Carcass.Shared.dll',B/'Mono.Nat.dll']:
+            copy(dep,tmp/dep.name)
+        code=sp.run([RT,bound,tmp/'world'],cwd=tmp,timeout=120).returncode
+        if not code and loopback:
+            copy(NET,tmp/NET.name)
+            code=sp.run([RT,bound,tmp/'socket-world','--loopback'],cwd=tmp,timeout=120).returncode
+        return code
 
 def suite(loopback):
     out=H/'dist/carcass'
@@ -59,6 +128,10 @@ def suite(loopback):
     run(RT,baseline)
     audit=compile_cs('Audit',['tests/Audit.cs'],[CECIL])
     run(RT,audit,G,out)
+    if ground_probe(out,H,loopback):
+        raise RuntimeError('ground lantern regression')
+    if lantern_probe(out,H,loopback):
+        raise RuntimeError('lantern regression')
     catalog=json.loads((G/'tld_Data/StreamingAssets/aa/catalog.json').read_bytes())
     assets={Path(s).stem for s in catalog['m_InternalIds'] if s.endswith('.prefab')}
     core={'CORPSE_Deer','CORPSE_Doe','CORPSE_Wolf','CORPSE_Moose','GEAR_RabbitCarcass','GEAR_Gut',
@@ -102,7 +175,15 @@ if __name__=='__main__':
                         help='probe rabbit targeting, pickup, inventory and ground harvest using these client sources')
     parser.add_argument('--rabbit-settlements',type=Path,metavar='BUILT_TREE',
                         help='run just the rabbit settlement regressions against this built 3.1 tree')
+    parser.add_argument('--lantern',type=Path,metavar='SOURCE_TREE',
+                        help='build and probe held lanterns using these production sources')
+    parser.add_argument('--ground-lamp',type=Path,metavar='SOURCE_TREE',
+                        help='build and probe placed lamps using these production sources')
     args=parser.parse_args()
+    if args.ground_lamp:
+        sys.exit(lantern_source(args.ground_lamp.resolve(),args.loopback,ground_probe))
+    if args.lantern:
+        sys.exit(lantern_source(args.lantern.resolve(),args.loopback))
     if args.meat or args.rabbit32:
         # Only the client sources vary. The shared protocol and host are unchanged.
         out=H/'dist/carcass'
