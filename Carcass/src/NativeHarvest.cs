@@ -18,6 +18,7 @@ namespace Carcass.ClientSide
             public Panel_BodyHarvest Panel;
             public GameObject Root;
             public BodyHarvest Target;
+            public int HideSlot;
             public PlayerControlMode Mode;
             public PlayerManager Player;
             public bool Controller, Opening, Exiting, AwaitRelease=true;
@@ -37,13 +38,20 @@ namespace Carcass.ClientSide
             var panel=InterfaceManager.GetPanel<Panel_BodyHarvest>() ?? InterfaceManager.LoadPanel<Panel_BodyHarvest>();
             if(!panel || panel.IsEnabled()) throw new InvalidOperationException("panel unavailable or occupied");
             var template=BodyView.HarvestTemplate(b);
-            if(!template) throw new InvalidOperationException("no BodyHarvest metadata for "+b.Prefab);
+            if(!template && b.Prefab!="WILDLIFE_Rabbit") throw new InvalidOperationException("no BodyHarvest metadata for "+b.Prefab);
             var stock=Species.Stock(b.Prefab);
             stock[3]=stock[4]=0;
-            var loot=BodyView.ResolveLoot(b,stock,out _,out _);
+            int hideSlot=b.Left[3]>0 ? 3 : b.Left[1]==0 && b.Left[4]>0 ? 4 : 1;
+            if(hideSlot!=1) { stock[1]=0; stock[hideSlot]=1; }
+            var loot=BodyView.ResolveLoot(b,stock,out _,out string error);
+            if(loot==null && hideSlot!=1 && (b.Left[0]>0 || b.Left[2]>0)) {
+                stock[hideSlot]=0; hideSlot=1;
+                loot=BodyView.ResolveLoot(b,stock,out _,out _);
+                Say(error);
+            }
             if(loot==null) throw new InvalidOperationException("missing native row prefabs");
 
-            var n=native=new NativeBinding{Panel=panel,Snapshot=b,Player=owner};
+            var n=native=new NativeBinding{Panel=panel,Snapshot=b,Player=owner,HideSlot=hideSlot};
             n.Root=new GameObject("SkyCoop harvest selection "+b.Id);
             n.Root.SetActive(false);
             n.Root.transform.position=BodyView.Position(b);
@@ -53,21 +61,31 @@ namespace Carcass.ClientSide
             target.enabled=true;
             target.RefreshInternalReferences();
             target.InitializeResourcesAndConditions();
-            target.m_LocalizedDisplayName=template.m_LocalizedDisplayName;
+            // A missing portable rabbit component can be the reason we are here.
+            // The authored ground hierarchy supplies panel defaults. Species loot
+            // and every available quantity still come from the network rabbit.
+            target.m_LocalizedDisplayName=template ? template.m_LocalizedDisplayName : Views[b.Id].Interaction.m_DefaultHoverText;
+            if(!template) template=target;
             target.m_MeatLabelOverride=template.m_MeatLabelOverride;
-            if(Species.Group(b.Prefab)!="bird") {
-                target.m_HideLabelOverride=template.m_HideLabelOverride;
-                target.m_GutLabelOverride=template.m_GutLabelOverride;
-            }
-            target.m_MeatPrefab=loot[0].gameObject;
-            target.m_HidePrefab=loot[1] ? loot[1].gameObject : null;
-            target.m_GutPrefab=loot[2].gameObject;
+            var hide=loot[hideSlot];
+            target.m_HideLabelOverride=template.m_HideLabelOverride;
             target.m_HideWeightKgPerUnit=template.m_HideWeightKgPerUnit;
+            if(hideSlot!=1) {
+                var part=hide.m_GearItemData;
+                target.m_HideLabelOverride=(part ? part.m_LocalizedName : null) ??
+                    new LocalizedString{m_LocalizationID=hideSlot==3?"Пух":"Коготь"};
+                target.m_HideWeightKgPerUnit=part ? part.m_BaseWeight : hide.WeightKG;
+            }
+            // Some bird templates label the gut row as down. The network gut slot always pays gut.
+            target.m_GutLabelOverride=Species.Group(b.Prefab)=="bird" ? BodyHarvest.s_DefaultGutLabel : template.m_GutLabelOverride;
+            target.m_MeatPrefab=loot[0].gameObject;
+            target.m_HidePrefab=hide ? hide.gameObject : null;
+            target.m_GutPrefab=loot[2].gameObject;
             target.m_GutWeightKgPerUnit=template.m_GutWeightKgPerUnit;
             target.m_MeatAvailableMax=target.m_MeatAvailableMin=target.m_MeatAvailableKG=QuarterKg*b.Left[0];
-            target.m_HideAvailableUnits=b.Left[1];
+            target.m_HideAvailableUnits=b.Left[hideSlot];
             target.m_GutAvailableUnits=b.Left[2];
-            target.m_HideIsAvailable=b.Left[1]>0;
+            target.m_HideIsAvailable=b.Left[hideSlot]>0;
             target.m_GutIsAvailable=b.Left[2]>0;
             target.m_HasInitialized=true;
             target.m_Condition=100f;
@@ -84,20 +102,20 @@ namespace Carcass.ClientSide
             n.Controller=n.Player.IsCharacterControllerEnabled();
             n.Opening=false;
             var meat=panel.m_MenuItem_Meat;
-            var hide=panel.m_MenuItem_Hide;
+            var hideRow=panel.m_MenuItem_Hide;
             var gut=panel.m_MenuItem_Gut;
-            if(!meat || !hide || !gut) throw new InvalidOperationException("missing native harvest rows");
+            if(!meat || !hideRow || !gut) throw new InvalidOperationException("missing native harvest rows");
             if(meat.m_AmountType!=Panel_BodyHarvest_MenuItem.AmountType.Weight ||
-                hide.m_AmountType!=Panel_BodyHarvest_MenuItem.AmountType.Unit ||
+                hideRow.m_AmountType!=Panel_BodyHarvest_MenuItem.AmountType.Unit ||
                 gut.m_AmountType!=Panel_BodyHarvest_MenuItem.AmountType.Unit ||
-                meat.HarvestAmountAvailable!=QuarterKg*b.Left[0] || hide.HarvestUnitsAvailable!=b.Left[1] ||
+                meat.HarvestAmountAvailable!=QuarterKg*b.Left[0] || hideRow.HarvestUnitsAvailable!=b.Left[hideSlot] ||
                 gut.HarvestUnitsAvailable!=b.Left[2]) throw new InvalidOperationException(
-                    $"rows={meat.m_AmountType}/{hide.m_AmountType}/{gut.m_AmountType} available={meat.HarvestAmountAvailable/QuarterKg},{hide.HarvestUnitsAvailable},{gut.HarvestUnitsAvailable} host={string.Join(",",b.Left)}");
+                    $"rows={meat.m_AmountType}/{hideRow.m_AmountType}/{gut.m_AmountType} available={meat.HarvestAmountAvailable/QuarterKg},{hideRow.HarvestUnitsAvailable},{gut.HarvestUnitsAvailable} host={string.Join(",",b.Left)}");
             n.MeatRow=meat;
             n.OriginalStep=meat.m_HarvestWeightIncrements;
             meat.m_HarvestWeightIncrements=QuarterKg;
             Trace("native/bound "+b.Prefab+" v"+b.Version+" left="+string.Join(",",b.Left),owner);
-            if(b.Left[3]+b.Left[4]>0) Say("Пух и коготь доступны через Shift+G.");
+            if(hideSlot==1 && b.Left[1]>0 && b.Left[4]>0) Say("После снятия шкуры откройте тушу снова, чтобы взять коготь.");
         }
 
         static bool Bound(Panel_BodyHarvest p) => native!=null && p && p==native.Panel &&
@@ -178,7 +196,8 @@ namespace Carcass.ClientSide
                 Trace("native/reject meat-units="+weight/QuarterKg+" available="+b.Left[0],owner);
                 return;
             }
-            var selection=new[]{units,panel.m_MenuItem_Hide.HarvestUnits,panel.m_MenuItem_Gut.HarvestUnits,0,0};
+            var selection=new[]{units,0,panel.m_MenuItem_Gut.HarvestUnits,0,0};
+            selection[native.HideSlot]=panel.m_MenuItem_Hide.HarvestUnits;
             if(!Species.Fits(selection,b.Left)) { Say("Проверьте выбранное количество."); return; }
             var tool=panel.GetSelectedTool();
             if(tool is not null && (!tool || !tool.m_InPlayerInventory || tool.IsWornOut() || !tool.m_BodyHarvestItem)) {
@@ -187,9 +206,8 @@ namespace Carcass.ClientSide
             if(Species.NeedsBlade(selection) && (!tool || !Tools.Contains(tool.name.Replace("(Clone)","").Trim()))) {
                 Say("Выберите исправный нож или топор."); return;
             }
-            take=selection;
-            Trace("native/confirm take="+string.Join(",",take)+" tool="+(tool?tool.name:"hands"),owner);
-            StartWork(b,owner,tool);
+            Trace("native/confirm take="+string.Join(",",selection)+" tool="+(tool?tool.name:"hands"),owner);
+            StartWork(b,owner,tool,selection);
         }
 
         [HarmonyPatch(typeof(Panel_BodyHarvest),nameof(Panel_BodyHarvest.OnHarvest))]

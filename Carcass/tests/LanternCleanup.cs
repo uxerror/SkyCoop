@@ -13,15 +13,13 @@ namespace Carcass.ClientSide
         {
             resetLampRig=reset;
             session=new ClientSession("departing");
-            notice=focus="departing";
+            focus="departing";
             stuns["departing"]=null;
             Retry["departing"]=1;
             submitted.Add(Guid.NewGuid(),null);
-            retryDraw=7;
             Reset();
-            if(session!=null || notice!=null || focus!=null || stuns.Count!=0 ||
-               Retry.Count!=0 || submitted.Count!=0 || retryDraw!=0)
-                throw new Exception("incomplete rabbit, harvesting, session or menu cleanup");
+            if(session!=null || focus!=null || stuns.Count!=0 || Retry.Count!=0 || submitted.Count!=0)
+                throw new Exception("incomplete rabbit, harvesting or session cleanup");
         }
     }
 }

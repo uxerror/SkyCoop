@@ -29,8 +29,10 @@ def variants():
 
 def regression_exe(prod, lantern_cleanup=False):
     files=['tests/'+s+'.cs' for s in ('Regression','Ux31','Wire','Baseline','HarvestDraw',
-                                     'HarvestInput','HarvestEnvironment','HarvestAssets','Meat','NativePanel','RabbitSettlements','RabbitInteraction')]
-    files.extend(prod/'src'/(s+'.cs') for s in ('Harvest','BodyView','NativeHarvest','RabbitClient','HarvestMenu','BitmapCard'))
+                                     'HarvestInput','HarvestEnvironment','HarvestAssets','Meat','NativePanel','RabbitSettlements','RabbitInteraction','Aim36')]
+    files.extend(prod/'src'/(s+'.cs') for s in ('Harvest','BodyView','NativeHarvest','RabbitClient'))
+    # Older source trees still compile their GUI against the legacy boundary.
+    files.extend(p for p in (prod/'src').glob('*.cs') if p.stem in ('HarvestMenu','BitmapCard'))
     if lantern_cleanup:
         files.append('tests/LanternCleanup.cs')
     return compile_cs('Regression',files,[B/SV,NET,B/'Carcass.Server.dll',B/'Carcass.Shared.dll'],
@@ -147,7 +149,7 @@ def suite(loopback):
         run(RT,regression,'--rabbit-settlements',tmp/'settlements',
             env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
         run(RT,regression,'--rabbit',tmp/'rabbit-world')
-        for args in [('--meat',tmp/'meat-world'),('--ground',),('--native',tmp/'native-world'),('--input',),()]:
+        for args in [('--meat',tmp/'meat-world'),('--ground',),('--native',tmp/'native-world'),('--input',),('--native36',),('--aim36',)]:
             run(RT,regression,'--client',*args,env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
         all_species=tmp/'variants.txt'
         all_species.write_text('\n'.join(variants()))
@@ -173,6 +175,10 @@ if __name__=='__main__':
                         help='probe ground meat using these client sources and local build dependencies')
     parser.add_argument('--rabbit32',type=Path,metavar='SOURCE_TREE',
                         help='probe rabbit targeting, pickup, inventory and ground harvest using these client sources')
+    parser.add_argument('--native36',type=Path,metavar='SOURCE_TREE',
+                        help='probe stock-panel routing and special parts using these client sources')
+    parser.add_argument('--aim36',type=Path,metavar='SOURCE_TREE',
+                        help='probe native ground hit mapping and the first callback using these client sources')
     parser.add_argument('--rabbit-settlements',type=Path,metavar='BUILT_TREE',
                         help='run just the rabbit settlement regressions against this built 3.1 tree')
     parser.add_argument('--lantern',type=Path,metavar='SOURCE_TREE',
@@ -184,15 +190,17 @@ if __name__=='__main__':
         sys.exit(lantern_source(args.ground_lamp.resolve(),args.loopback,ground_probe))
     if args.lantern:
         sys.exit(lantern_source(args.lantern.resolve(),args.loopback))
-    if args.meat or args.rabbit32:
+    for source,probe in ((args.rabbit32,('--rabbit32',)), (args.native36,('--client','--native36')),
+                         (args.meat,('--client','--meat')), (args.aim36,('--client','--aim36'))):
+        if not source:
+            continue
         # Only the client sources vary. The shared protocol and host are unchanged.
         out=H/'dist/carcass'
         for dll in (out/'Mods'/SV,out/'UserLibs/Carcass.Server.dll',out/'UserLibs/Carcass.Shared.dll',
                     NET,G/'UserLibs/Mono.Nat.dll'):
             copy(dll,B/dll.name)
         with tempfile.TemporaryDirectory(dir=B) as scratch:
-            probe=['--rabbit32'] if args.rabbit32 else ['--client','--meat']
-            sys.exit(sp.run([RT,regression_exe((args.rabbit32 or args.meat).resolve()),*probe,scratch],cwd=B,timeout=120,
+            sys.exit(sp.run([RT,regression_exe(source.resolve()),*probe,scratch],cwd=B,timeout=120,
                             env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'}).returncode)
     if args.rabbit_settlements:
         prod=args.rabbit_settlements.resolve()

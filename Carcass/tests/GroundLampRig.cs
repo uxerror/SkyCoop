@@ -14,9 +14,19 @@ using static SkyCoopServer.DataStr;
 namespace UnityEngine {
     public class Object {
         public string name {get;set;}
-        public static implicit operator bool(Object obj)=>obj!=null && !obj.destroyed;
+        static int nextId;
+        readonly int instanceId=--nextId;
+        public static implicit operator bool(Object obj)=>obj is not null && !obj.destroyed;
+        public static bool operator ==(Object a,Object b) {
+            if(a is null) return !b;
+            if(b is null) return !a;
+            return a.instanceId==b.instanceId;
+        }
+        public static bool operator !=(Object a,Object b)=>!(a==b);
+        public override bool Equals(object obj)=>obj is Object other && this==other;
+        public override int GetHashCode()=>instanceId;
         public bool destroyed;
-        public int GetInstanceID()=>GetHashCode();
+        public int GetInstanceID()=>instanceId;
         public static void Destroy(Object obj) { obj.destroyed=true; }
     }
     public struct Vector3 { public float x,y,z; public Vector3(float x,float y,float z){this.x=x;this.y=y;this.z=z;} }
@@ -73,6 +83,7 @@ namespace Il2Cpp {
     using Il2CppTLD.Gear;
     public class GearItem:Component {
         public KeroseneLampItem m_KeroseneLampItem; public GearItemSaveDataProxy save;
+        public GearItem Rewrap()=>(GearItem)MemberwiseClone();
         public static float nativeHours=700;
         public GearItemSaveDataProxy Serialize(bool omit) {if(omit)throw new Exception("incomplete proxy");return save;}
         public void Deserialize(GearItemSaveDataProxy proxy,bool original) {
@@ -87,8 +98,16 @@ namespace Il2Cpp {
     public class GearItemSaveDataProxy:Il2CppSystem.Object {public string m_KeroseneLampItemSerialized; public float m_CurrentHPProxy=43.25f; public string m_Other="opaque:42";}
     public static class Utils {
         static JsonSerializerOptions options=new(){IncludeFields=true};
-        public static string SerializeObject(Il2CppSystem.Object o)=>JsonSerializer.Serialize(o,o.GetType(),options);
-        public static T DeserializeObject<T>(string text)=>JsonSerializer.Deserialize<T>(text,options);
+        // The installed ItemLiquidVolumeConverter has native ReadJson/WriteJson
+        // thunks. Exercise an integer converter independently of field serialization.
+        sealed class UnitsConverter:System.Text.Json.Serialization.JsonConverter<Il2CppTLD.IntBackedUnit.ItemLiquidVolume> {
+            public override Il2CppTLD.IntBackedUnit.ItemLiquidVolume Read(ref Utf8JsonReader r,Type t,JsonSerializerOptions o)=>new(r.GetInt64());
+            public override void Write(Utf8JsonWriter w,Il2CppTLD.IntBackedUnit.ItemLiquidVolume v,JsonSerializerOptions o)=>w.WriteNumberValue(v.m_Units);
+        }
+        static JsonSerializerOptions converted=new(options){Converters={new UnitsConverter()}};
+        public static bool scalarVolume;
+        public static string SerializeObject(Il2CppSystem.Object o)=>JsonSerializer.Serialize(o,o.GetType(),scalarVolume?converted:options);
+        public static T DeserializeObject<T>(string text)=>JsonSerializer.Deserialize<T>(text,scalarVolume?converted:options);
     }
     public static class GameManager {public static TimeOfDay GetTimeOfDayComponent()=>new(); public static UniStormWeatherSystem GetUniStorm()=>null;}
     public class UniStormWeatherSystem:Component { public void SetElapsedHours(float h){} public void SetNormalizedTime(float h){} }
@@ -133,11 +152,14 @@ namespace SkyCoopClient {
     }
 }
 static class GroundBridge {
+    public static void Pause(KeroseneLampItem lamp){}
     public static void Preview(GearItem gear){}
     public static void StartPreview(GearItem gear){}
     public static void Stowed(){}
     public static void SwitchOff(KeroseneLampItem lamp){}
     public static void Cancel(){}
+    public static void CancelPrefix(){}
+    public static void Exit(){}
     public static void Capture(GearItem gear){}
     public static void Deposit(GearItem gear,float hp,int style,string recipe,float volume,float cooking,float finish){}
     public static void Place(GearItem gear){}

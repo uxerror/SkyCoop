@@ -52,11 +52,29 @@ namespace Carcass
                 if (lamp.ContainsKey("m_OnProxy") && !(lamp["m_OnProxy"] is JsonValue on && on.TryGetValue<bool>(out _))) return false;
                 if (lamp.ContainsKey("m_HoursPlayed") && !(lamp["m_HoursPlayed"] is JsonValue time &&
                     time.TryGetValue<float>(out var h) && float.IsFinite(h) && h>=0)) return false;
-                return lamp[Volume] is JsonObject volume && Unambiguous(volume,"m_Units") && volume["m_Units"] is JsonValue value &&
-                    value.TryGetValue<long>(out units) && UnitsValid(units);
+                return TryUnits(lamp,out units) && UnitsValid(units);
             } catch(JsonException) { return false; }
               catch(ArgumentException) { return false; } // Includes duplicate JSON keys.
               catch(InvalidOperationException) { return false; }
+        }
+
+        // The native volume has a JSON converter. Admit an exact integer
+        // scalar only when the sender also verifies it against the native proxy.
+        public static bool TryUnits(JsonObject lamp,out long units)
+        {
+            units=0;
+            var value=lamp[Volume];
+            if (value is JsonObject volume) {
+                if (!Unambiguous(volume,"m_Units")) return false;
+                value=volume["m_Units"];
+            }
+            return value is JsonValue n && n.TryGetValue<long>(out units);
+        }
+
+        public static void SetUnits(JsonObject lamp,long units)
+        {
+            if (lamp[Volume] is JsonObject volume) volume["m_Units"]=units;
+            else lamp[Volume]=units;
         }
 
         public static bool TryRead(string json,out JsonObject gear,out JsonObject lamp,out long units)

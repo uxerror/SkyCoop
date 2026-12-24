@@ -11,7 +11,10 @@ namespace Carcass.ServerSide
     public static partial class Rules
     {
         static int groundLogs;
+        static long groundMinute;
         static void GroundLog(string msg) {
+            long minute=Environment.TickCount64/60000;
+            if (minute!=groundMinute) { groundMinute=minute; groundLogs=0; }
             if (groundLogs>=64) return;
             groundLogs++;
             Logger.Log("Фонарь на земле | "+msg);
@@ -22,15 +25,26 @@ namespace Carcass.ServerSide
         public static bool GroundDeposit(NetPeer peer,Server server,string name,ref int style,ref float finish,
                                         string json,string pot,bool slot,bool recipe)
         {
-            if (name!=HeldLantern.Gear || !PlacedLantern.Reserved(style)) return true;
+            if (name!=HeldLantern.Gear) return true;
+            if (!PlacedLantern.Reserved(style)) {
+                GroundLog($"приём обычный игрок={peer.Id} style={style}");
+                return true;
+            }
             if (style!=PlacedLantern.Deposit || !CurrentGearSender(peer,server) ||
-                !server.m_Rules.m_CanDropItems || !string.IsNullOrEmpty(pot) || slot || recipe) return false;
+                !server.m_Rules.m_CanDropItems || !string.IsNullOrEmpty(pot) || slot || recipe) {
+                GroundLog($"отказ контекст style={style}"); return false;
+            }
             var player=server.GetPlayerDataByNetPeer(peer);
-            if (player?.m_GamePlayState!=PlayerData.GamePlayState.Alive || string.IsNullOrEmpty(player.m_Scene)) return false;
+            if (player?.m_GamePlayState!=PlayerData.GamePlayState.Alive || string.IsNullOrEmpty(player.m_Scene)) {
+                GroundLog("отказ игрок/сцена"); return false;
+            }
             float now=server.m_Timeline?.m_ElapsedInGameHours ?? float.NaN;
             if (!GroundLampFuel.TryRead(json,out _,out var lamp,out long units) ||
-                !GroundLampFuel.TryBurn(lamp,units,out _,out _,out double duration) || finish!=(float)duration) return false;
+                !GroundLampFuel.TryBurn(lamp,units,out _,out _,out double duration) || finish!=(float)duration) {
+                GroundLog($"отказ данные/срок игрок={peer.Id}"); return false;
+            }
             if (!GroundLampFuel.ClockValid(now)) {
+                GroundLog("возврат часы сервера");
                 ServerSend.SendPickUpGear(peer,name,json,true);
                 return false;
             }
@@ -76,7 +90,7 @@ namespace Carcass.ServerSide
             double fuel=elapsed>=hours ? 0 : v.m_Style==PlacedLantern.LegacyWorld ?
                 units*((hours-elapsed)/hours) : Math.Max(0,(units-debit)-elapsed*rate);
             long whole=(long)Math.Ceiling(fuel);
-            lamp[GroundLampFuel.Volume]["m_Units"]=whole;
+            GroundLampFuel.SetUnits(lamp,whole);
             // Until the receiving item supplies its native clock, keep the
             // settled grant stowed so native catch-up cannot debit it again.
             lamp["m_OnProxy"]=false;
@@ -104,6 +118,7 @@ namespace Carcass.ServerSide
             float now=server.m_Timeline?.m_ElapsedInGameHours ?? float.NaN;
             bool valid=row!=null && GroundLampFuel.ClockValid(now) && now>=v.m_DroppedTime &&
                 ReadInterval(row,out _,out _,out _,out _,out _,out _);
+            GroundLog($"отправка модели {v.m_GUID} valid={valid} час={now}");
             var writer=new NetDataWriter();
             writer.Put((int)Packet.Type.ClientSendGear);
             writer.Put(v);

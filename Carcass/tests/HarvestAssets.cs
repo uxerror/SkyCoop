@@ -10,18 +10,25 @@ namespace UnityEngine
     public class Behaviour : Component { public bool enabled=true; }
     class Mesh : Object { public int vertexCount=3; }
     class Renderer : Behaviour { public Bounds bounds=new(); public object sharedMaterials; }
-    class MeshRenderer : Renderer {}
+    class MeshRenderer : Renderer {
+        public static Bounds fixtureBounds;
+        public MeshRenderer() { bounds=fixtureBounds; }
+    }
     class SkinnedMeshRenderer : Renderer { public Mesh sharedMesh=null; public void BakeMesh(Mesh mesh,bool scale) {} }
     class MeshFilter : Component { public Mesh sharedMesh; }
     class LOD { public Renderer[] renderers=Array.Empty<Renderer>(); }
     class LODGroup : Component { public LOD[] GetLODs()=>Array.Empty<LOD>(); }
     class Collider : Behaviour {}
-    class BoxCollider : Collider { public Vector3 size; }
+    class BoxCollider : Collider {
+        public Vector3 size;
+        public Bounds bounds=>this ? new(){center=transform.position,size=size} :
+            throw new InvalidOperationException("bounds of destroyed collider");
+    }
 }
 namespace Il2Cpp
 {
     class vp_Layer { public const int Gear=1; }
-    class LocalizedString { public string m_LocalizationID; }
+    public class LocalizedString { public string m_LocalizationID; }
     public class AssetReference {
         public GameObject asset;
         public bool RuntimeKeyIsValid()=>asset;

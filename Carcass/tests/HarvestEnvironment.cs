@@ -17,6 +17,7 @@ namespace UnityEngine
         public static Vector3 zero=>default;
         public static Vector3 operator +(Vector3 a,Vector3 b)=>new(a.x+b.x,a.y+b.y,a.z+b.z);
         public static Vector3 operator -(Vector3 a,Vector3 b)=>new(a.x-b.x,a.y-b.y,a.z-b.z);
+        public static float Dot(Vector3 a,Vector3 b)=>a.x*b.x+a.y*b.y+a.z*b.z;
         public static float Distance(Vector3 a,Vector3 b)=>MathF.Sqrt(
             MathF.Pow(a.x-b.x,2)+MathF.Pow(a.y-b.y,2)+MathF.Pow(a.z-b.z,2));
     }
@@ -27,7 +28,15 @@ namespace UnityEngine
         public static Quaternion Inverse(Quaternion q)=>q;
         public static Quaternion operator *(Quaternion a,Quaternion b)=>default;
     }
-    record struct Ray(Vector3 origin,Vector3 direction);
+    // Unity's Ray constructor normalizes nonzero directions.
+    record struct Ray {
+        public Vector3 origin,direction;
+        public Ray(Vector3 origin,Vector3 direction) {
+            this.origin=origin;
+            float length=Vector3.Distance(direction,default);
+            this.direction=length>0 ? new(direction.x/length,direction.y/length,direction.z/length) : default;
+        }
+    }
     enum QueryTriggerInteraction { Ignore }
     static class Physics {
         public const int DefaultRaycastLayers=1;
@@ -36,8 +45,14 @@ namespace UnityEngine
         public static Func<Ray,float,RaycastHit[]> surfaces;
         public static bool Raycast(Ray r,float d,int mask,QueryTriggerInteraction q)=>
             obstruction || surfaces?.Invoke(r,d).Length>0;
+        public static bool Raycast(Ray ray,out RaycastHit hit,float distance,int mask,QueryTriggerInteraction triggers) {
+            hit=obstruction ? new RaycastHit{collider=wall} : (surfaces?.Invoke(ray,distance)??Array.Empty<RaycastHit>())
+                .OrderBy(h=>Vector3.Distance(ray.origin,h.point)).FirstOrDefault();
+            return hit.collider;
+        }
         public static int RaycastNonAlloc(Ray ray,Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<RaycastHit> hits,
             float distance,int mask,QueryTriggerInteraction triggers) {
+            if(obstruction) {hits[0]=new RaycastHit{collider=wall}; return 1;}
             int count=Math.Min(hits.Length,centerHits.Length);
             for(int i=0;i<count;i++) hits[i]=new RaycastHit{collider=centerHits[i]};
             if(surfaces!=null) foreach(var hit in surfaces(ray,distance)) {
@@ -46,6 +61,7 @@ namespace UnityEngine
             }
             return count;
         }
+        static readonly Component wall=new GameObject("wall").AddComponent<BoxCollider>();
     }
     public class Component : Object {
         public Transform transform=new();
@@ -189,6 +205,11 @@ namespace Il2CppTLD.IntBackedUnit
 }
 namespace Il2Cpp
 {
+    static class HUDMessage {
+        internal static string Last;
+        internal static int Count;
+        public static void AddMessage(string message,bool highPriority,bool ignoreOverlayActive) { Last=message; Count++; }
+    }
     enum PlayerControlMode { Normal, Locked, Inspect }
     class PlayerManager : Component {
         public enum InventoryInstantiateFlags { DoNotStack,EnableNotificationFlag }
@@ -253,7 +274,7 @@ namespace Il2Cpp
     public class FoodItem : Component {public float m_CaloriesTotal,m_CaloriesRemaining; public bool m_IsRawMeat;}
     public class FoodWeight : Component {public float m_CaloriesPerKG=500;}
     public class Tool : Component {public float m_HPDecreasePerHourUse;}
-    public class GearItemData : UnityEngine.Object {public ItemWeight m_BaseWeight;}
+    public class GearItemData : UnityEngine.Object {public ItemWeight m_BaseWeight; public LocalizedString m_LocalizedName;}
     class Hunger {public float charged; public void RemoveReserveCalories(float n)=>charged+=n;}
     class Inventory : Component {public GearItem tool; public GearItem GetHighestConditionGearThatMatchesName(string n)=>tool;}
     public class Condition : Component {public bool dead; public bool IsConsideredDead()=>dead;}
@@ -328,13 +349,14 @@ namespace Il2Cpp
     }
     class BodyHarvestManager { public static void AddBodyHarvest(BodyHarvest target){} }
     public class BodyHarvest : Behaviour {
+        public static LocalizedString s_DefaultGutLabel=new();
         public GearItem m_GearItem;
         public bool m_HideIsAvailable,m_GutIsAvailable,m_HasInitialized,m_CanQuarter,m_AllowFreezing,m_AllowDecay,m_HaveBonusItemsBeenHarvested;
         public AssetReference[] m_BonusItemsOnHarvestHide;
         public float m_Condition;
         public ItemWeight m_HideWeightKgPerUnit,m_GutWeightKgPerUnit,m_MeatAvailableMax,m_MeatAvailableMin,m_MeatAvailableKG;
         public int m_HideAvailableUnits,m_GutAvailableUnits;
-        public string m_LocalizedDisplayName,m_MeatLabelOverride,m_HideLabelOverride,m_GutLabelOverride;
+        public LocalizedString m_LocalizedDisplayName,m_MeatLabelOverride,m_HideLabelOverride,m_GutLabelOverride;
         public GameObject m_MeatPrefab,m_HidePrefab,m_GutPrefab;
         public void RefreshInternalReferences() {m_GearItem=GetComponent<GearItem>();}
         public void InitializeResourcesAndConditions() {m_HasInitialized=true;}
@@ -370,6 +392,7 @@ namespace Il2CppInterop.Runtime.InteropTypes.Arrays
 namespace SkyCoop
 {
     public class Comps {
+        public class DroppedGearVisual : Component {}
         public class NetworkPlayer {public enum Actions {None,Harvesting}}
         public class BaseAiHook : Component {public bool m_IsActor; public string m_GUID="";}
     }

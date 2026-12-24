@@ -12,8 +12,18 @@ namespace Carcass.ClientSide
     internal sealed class BodyView : IDisposable
     {
         public readonly GameObject Root;
-        public Bounds Bounds;
-        public Bounds RabbitAim;
+        public BoxCollider Collider;
+        // A live-stun "hidden" message can retire the view a frame before
+        // "held" validates the hand transfer against its last visible geometry.
+        Bounds retiredBounds;
+        public Bounds Bounds => Collider ? Collider.bounds : retiredBounds;
+        public Bounds RabbitAim {
+            get {
+                var aim=Bounds;
+                aim.Expand(0.28f);
+                return aim;
+            }
+        }
         public bool IsRabbit;
         internal string LastAim, LastRay;
         public Il2CppTLD.Interactions.SimpleInteraction Interaction;
@@ -76,21 +86,17 @@ namespace Carcass.ClientSide
                 bounds.center+=offset;
                 view.IsRabbit=b.Prefab=="WILDLIFE_Rabbit";
                 bounds.Expand(0.18f);
-                view.Bounds=bounds;
-                if(view.IsRabbit) {
-                    // Soft margin for the bitmap prompt and an unclaimed floor
-                    // hit. Keep the physical collider small for other targets.
-                    var aim=bounds;
-                    aim.Expand(0.28f);
-                    view.RabbitAim=aim;
-                }
                 var hit=new GameObject("Carcass interaction");
                 hit.transform.position=bounds.center;
                 hit.transform.SetParent(view.Root.transform,true);
                 hit.layer=vp_Layer.Gear;
-                hit.AddComponent<BoxCollider>().size=bounds.size;
+                view.Collider=hit.AddComponent<BoxCollider>();
+                view.Collider.size=bounds.size;
                 view.Interaction=hit.AddComponent<Il2CppTLD.Interactions.SimpleInteraction>();
-                var label=Harvest.DisplayName(b);
+                var label=Species.Group(b.Prefab) switch {
+                    "deer"=>b.Prefab=="WILDLIFE_Doe"?"Лань":"Олень","wolf"=>"Волк","bear"=>"Медведь","moose"=>"Лось",
+                    "rabbit"=>"Заяц","bird"=>"Куропатка","cougar"=>"Пума",_=>"Туша"
+                };
                 view.Interaction.m_DefaultHoverText=new LocalizedString{m_LocalizationID=label};
                 view.Interaction.HoverText=label;
                 view.Interaction.m_CanInteract=true;
@@ -136,6 +142,7 @@ namespace Carcass.ClientSide
         }
         public void Dispose()
         {
+            if(Collider) retiredBounds=Collider.bounds;
             if (Root) Object.Destroy(Root);
             foreach(var mesh in owned) if(mesh) Object.Destroy(mesh);
         }
@@ -154,8 +161,6 @@ namespace Carcass.ClientSide
 
         internal static BodyHarvest InstantiateHarvest(Body b,GameObject staging)
         {
-            var template=HarvestTemplate(b);
-            if(!template) throw new InvalidOperationException("missing species BodyHarvest "+b.Prefab);
             var corpse=Corpse(b,Asset(b.Prefab));
             // Use an authored ground carcass hierarchy. An AI or a carryable gear prefab
             // would run an independent wildlife/pickup lifecycle on activation.

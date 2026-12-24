@@ -84,8 +84,16 @@ class GroundLampBinding
         Hook("Carcass.ClientSide.LampPlacementUnequip","Finalizer","EndLampStow","Stowed",1,helpers);
         Hook("Carcass.ClientSide.LampStartPlacement","Prefix","BeginLampPreview","StartPreview",1,helpers);
         Hook("Carcass.ClientSide.LampSwitchOff","Prefix","LampSwitchedOff","SwitchOff",1,helpers);
-        Hook("Carcass.ClientSide.LampPlacementCancel","Postfix","EndLampPreview","Cancel",1,helpers);
-        Hook(gears+"/PlayerManager_PlaceMeshInWorld","Prefix","CaptureGroundDrop","Place",1);
+        if (helpers.GetType("Carcass.ClientSide.LampPause")!=null)
+            Hook("Carcass.ClientSide.LampPause","Prefix","LampPaused","Pause",1,helpers);
+        else Hook("Carcass.ClientSide.LampSwitchOff","Prefix","LampSwitchedOff","Pause",1,helpers);
+        var cancel=helpers.GetType("Carcass.ClientSide.LampPlacementCancel");
+        Hook("Carcass.ClientSide.LampPlacementCancel",cancel?.Methods.Any(m=>m.Name=="Prefix")==true?"Prefix":"Postfix",
+            "EndLampPreview","Cancel",1,helpers);
+        Hook("Carcass.ClientSide.LampPlacementCancel","Prefix","EndLampPreview","CancelPrefix",1,helpers);
+        bool placementCapture=helpers.GetType("Carcass.ClientSide.Harvest").Methods.Any(m=>m.Name=="CaptureGroundPlacement");
+        Hook(gears+"/PlayerManager_PlaceMeshInWorld","Prefix",placementCapture?"CaptureGroundPlacement":"CaptureGroundDrop","Place",1);
+        Hook("Carcass.ClientSide.LampPlacementExit","Postfix","EndLampPreview","Exit",1,helpers);
         Hook(gears+"/GearItem_Drop","Prefix","CaptureGroundDrop","Capture",1);
         Hook(gears,"HandleGearDropped","GroundFactoryResult","Factory",1);
         Hook(gears,"HandleGearDropped","ApplyGroundLamp","Visual",2);

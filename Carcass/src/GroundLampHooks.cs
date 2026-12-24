@@ -50,10 +50,16 @@ namespace Carcass.ClientSide
     static class LampSwitchOff
     {
         static IEnumerable<MethodBase> TargetMethods() {
-            foreach(var name in new[]{nameof(KeroseneLampItem.TurnOff),nameof(KeroseneLampItem.TurnOffDelayed),nameof(KeroseneLampItem.PauseLight)})
+            foreach(var name in new[]{nameof(KeroseneLampItem.TurnOff),nameof(KeroseneLampItem.TurnOffDelayed)})
                 yield return AccessTools.Method(typeof(KeroseneLampItem),name);
         }
         static void Prefix(KeroseneLampItem __instance) => Harvest.LampSwitchedOff(__instance);
+    }
+
+    [HarmonyPatch(typeof(KeroseneLampItem), nameof(KeroseneLampItem.PauseLight))]
+    static class LampPause
+    {
+        static void Prefix(KeroseneLampItem __instance) => Harvest.LampPaused(__instance);
     }
 
     [HarmonyPatch]
@@ -71,7 +77,7 @@ namespace Carcass.ClientSide
     [HarmonyPatch(typeof(PlayerManager), nameof(PlayerManager.CancelPlaceMesh))]
     static class LampPlacementCancel
     {
-        static void Postfix() => Harvest.EndLampPreview();
+        static void Prefix() { Harvest.EndLampPreview(); Harvest.EndGroundDrop(); }
     }
 
     [HarmonyPatch(typeof(PlayerManager), nameof(PlayerManager.ExitMeshPlacement))]

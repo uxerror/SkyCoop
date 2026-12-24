@@ -401,6 +401,68 @@ class GroundLampTest : IDisposable
             lamp.on=true;GroundBridge.Preview(gear);lamp.on=false;GroundBridge.Stowed();GroundBridge.SwitchOff(lamp);
             Check(Style()==0,"explicit off after placement stow masked");
         });
+        Case("placement-stow-pause",(t,c)=>{
+            var go=new GameObject(Lamp);var gear=go.AddComponent<GearItem>();
+            var lamp=gear.m_KeroseneLampItem=go.AddComponent<KeroseneLampItem>();
+            int Style(bool separatePause) {
+                lamp.paused=false;lamp.on=true;lamp.rate=new(11);lamp.m_CurrentFuelLiters=new(55);gear.save=Saved(55,true);
+                GroundBridge.StartPreview(gear);GroundBridge.Preview(gear);GroundBridge.Pause(lamp);
+                lamp.paused=true;GroundBridge.Stowed();
+                if(separatePause) GroundBridge.Pause(lamp);
+                GroundBridge.Place(gear);
+                int style=-1;
+                ClientSend.Sink=w=>{var r=new NetDataReader(w.CopyData());r.GetInt();r.GetString();Packet.GetVector3(r);
+                    Packet.GetQuaternion(r);r.GetString();r.GetFloat();style=r.GetInt();};
+                GroundBridge.Deposit(gear,1,0,"",0,0,0);return style;
+            }
+            Check(Style(false)==0x3501,"burning preview lost to its own placement pause");
+            Check(Style(true)==0,"independent pause inherited placement exemption");
+        });
+        Case("preview-and-saved-switch",(t,c)=>{
+            var go=new GameObject(Lamp);var gear=go.AddComponent<GearItem>();
+            var lamp=gear.m_KeroseneLampItem=go.AddComponent<KeroseneLampItem>();
+            lamp.rate=new(11);lamp.m_CurrentFuelLiters=new(55);
+            int Style(bool savedOn,string interruption) {
+                lamp.on=true;gear.save=Saved(55,savedOn);GroundBridge.StartPreview(gear);
+                if(interruption=="empty hands") { GroundBridge.Preview(null);GroundBridge.Stowed(); }
+                if(interruption=="off") GroundBridge.SwitchOff(lamp);
+                if(interruption=="cancel") GroundBridge.Cancel();
+                var placed=gear.Rewrap();
+                Check(!ReferenceEquals(gear,placed) && gear==placed,"native identity fixture");
+                lamp.on=false;GroundBridge.Place(placed);GroundBridge.Exit();
+                if(interruption=="late off") GroundBridge.SwitchOff(lamp);
+                int style=-1;
+                ClientSend.Sink=w=>{var r=new NetDataReader(w.CopyData());r.GetInt();r.GetString();Packet.GetVector3(r);
+                    Packet.GetQuaternion(r);r.GetString();r.GetFloat();style=r.GetInt();};
+                GroundBridge.Deposit(placed.Rewrap(),1,0,"",0,0,0);return style;
+            }
+            Check(Style(true,"")==0x3501,"lit preview and native saved switch lost before stock postfix");
+            Check(Style(true,"empty hands")==0x3501,"unequipping an empty hand erased the object being placed");
+            Check(Style(false,"")==0 && Style(true,"off")==0 && Style(true,"cancel")==0 && Style(true,"late off")==0,
+                "uncorroborated, extinguished or cancelled sample carried over");
+        });
+        Case("restore-inside-cancel",(t,c)=>{
+            var go=new GameObject(Lamp);var gear=go.AddComponent<GearItem>();
+            var lamp=gear.m_KeroseneLampItem=go.AddComponent<KeroseneLampItem>();
+            lamp.on=true;lamp.rate=new(11);lamp.m_CurrentFuelLiters=new(55);gear.save=Saved(55,false);
+            GroundBridge.Preview(gear);lamp.on=false;GroundBridge.Stowed();
+            GroundBridge.CancelPrefix(); // Before a nested RestoreTransform postfix can send.
+            int style=-1;
+            ClientSend.Sink=w=>{var r=new NetDataReader(w.CopyData());r.GetInt();r.GetString();Packet.GetVector3(r);
+                Packet.GetQuaternion(r);r.GetString();r.GetFloat();style=r.GetInt();};
+            GroundBridge.Deposit(gear,1,0,"",0,0,0);
+            Check(style==0,"cancelled stow tagged an ordinary restore");
+        });
+        Case("integer-volume-converter",(t,c)=>{
+            Utils.scalarVolume=true;
+            try {
+                var id=t.Drop(c,Lamp,600,300,true);
+                Check(c.Lit(id),"verified scalar fuel went through Style 0");
+                t.s.m_Timeline.m_ElapsedInGameHours=41;
+                Check(Restore(t.Pickup(c,id),true).m_KeroseneLampItem.m_CurrentFuelLiters.m_Units==300,
+                    "converted fuel failed to settle in its original representation");
+            } finally { Utils.scalarVolume=false; }
+        });
         Case("removed-replay",(t,c)=>{
             var id=t.Drop(c,Lamp,600,300,true);var visual=c.rows[id];var old=c.roots[id];
             c.roots.Remove(id);c.Spawn(visual);

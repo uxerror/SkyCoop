@@ -103,8 +103,8 @@ namespace Carcass.ClientSide
         static void RabbitGround(PlayerManager player,Body b,string reason)
         {
             if(RabbitUnsettled(b.Id)) { Say("Ожидается ответ сервера о тушке зайца."); return; }
-            BeginSelection(player,b);
-            RabbitLog("ground",b.Id,"bitmap v="+b.Version+" left="+string.Join(",",b.Left));
+            OpenGroundPanel(player,b);
+            RabbitLog("ground",b.Id,"panel v="+b.Version+" left="+string.Join(",",b.Left));
             Say(reason+" Разделайте тушку на земле.");
         }
         static void RequestRabbit(PlayerManager player,Body b,Message stun)

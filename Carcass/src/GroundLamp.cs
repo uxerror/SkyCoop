@@ -18,15 +18,37 @@ namespace Carcass.ClientSide
         // A placement preview can outlive a frame. Only the exact native gear
         // object in that operation can consume the pre-unequip sample.
         static GearItem previewBurning, stowedBurning, droppingBurning;
+        static GearItem stowPaused, dropPaused, placedPreview;
         static readonly Stack<GearItem> stowing=new();
         // Keep a fractional native unit with its actual inventory instance.
         // Unity may rewrap a native object between managed callbacks.
         static readonly Dictionary<int,(GearItem Gear,double Debit)> debits=new();
         static GroundLampScene groundScene = new();
         static int groundLogs;
+        static readonly Dictionary<string,int> groundSamples=new();
+        static long logMinute=-1;
+
+        static void RefreshLogBudget()
+        {
+            long minute=Environment.TickCount64/60000;
+            if (minute==logMinute) return;
+            logMinute=minute;
+            groundSamples.Clear();
+            groundLogs=0;
+        }
+
+        internal static void GroundTrace(string stage,string detail)
+        {
+            RefreshLogBudget();
+            int n=groundSamples.GetValueOrDefault(stage);
+            if (n>=12) return;
+            groundSamples[stage]=n+1;
+            SkyCoop.Logger.Log(ConsoleColor.DarkYellow,$"Фонарь на земле | {stage} {detail}");
+        }
 
         internal static void GroundLog(string message)
         {
+            RefreshLogBudget();
             if (groundLogs>=96) return;
             groundLogs++;
             SkyCoop.Logger.Log(ConsoleColor.DarkYellow,"Фонарь на земле | "+message);
@@ -45,14 +67,23 @@ namespace Carcass.ClientSide
         internal static void BeginLampPreview(GearItem gear)
         {
             if (gear && previewBurning==gear) return;
-            stowedBurning=null;
-            previewBurning=Burning(LampOf(gear)) ? gear : null;
+            stowPaused=stowedBurning=null;
+            var lamp=LampOf(gear);
+            previewBurning=Burning(lamp) ? gear : null;
             if (previewBurning) GroundLog("начало размещения №"+gear.GetInstanceID());
+            else if (lamp) GroundTrace("preview-unlit",$"id={gear.GetInstanceID()} on={lamp.IsOn()} paused={lamp.IsPaused()} off={lamp.m_TurningOff} fuel={lamp.m_CurrentFuelLiters.m_Units}");
         }
 
         internal static void BeginLampStow(GearItem gear)
         {
-            BeginLampPreview(gear);
+            // StartPlaceMesh names the object being placed. Unequip names the
+            // item in hand, which may be empty or unrelated during inspection.
+            if (previewBurning && gear!=previewBurning) {
+                GroundTrace("other-stow",$"preview={previewBurning.GetInstanceID()} hand={(gear?gear.GetInstanceID():0)}");
+                stowing.Push(null);
+                return;
+            }
+            if (!previewBurning) BeginLampPreview(gear);
             stowing.Push(Burning(LampOf(gear)) || (gear && stowedBurning==gear) ? gear : null);
         }
 
@@ -60,56 +91,99 @@ namespace Carcass.ClientSide
         {
             if (stowing.Count==0) return;
             var gear=stowing.Pop();
-            if (gear && previewBurning==gear) stowedBurning=gear;
+            if (gear && previewBurning==gear) {
+                stowedBurning=gear;
+                GroundTrace("stow",$"id={gear.GetInstanceID()} placementPause={stowPaused==gear}");
+            }
+        }
+
+        internal static void LampPaused(KeroseneLampItem lamp)
+        {
+            if (stowing.Count!=0 && LampOf(stowing.Peek())==lamp) {
+                stowPaused=stowing.Peek();
+                return;
+            }
+            LampSwitchedOff(lamp);
         }
 
         internal static void LampSwitchedOff(KeroseneLampItem lamp)
         {
             if (stowing.Count!=0 && LampOf(stowing.Peek())==lamp) return;
-            if (LampOf(previewBurning)==lamp) EndLampPreview();
-            if (LampOf(droppingBurning)==lamp) EndGroundDrop();
+            if (LampOf(previewBurning)==lamp) {
+                GroundTrace("preview-off","id="+previewBurning.GetInstanceID());
+                EndLampPreview();
+            }
+            if (LampOf(droppingBurning)==lamp || LampOf(placedPreview)==lamp) {
+                GroundTrace("capture-off","lamp="+lamp.GetInstanceID());
+                EndGroundDrop();
+            }
         }
 
-        internal static void EndLampPreview() { previewBurning=null; stowedBurning=null; }
+        internal static void EndLampPreview() { previewBurning=stowedBurning=stowPaused=null; }
 
-        static bool DropLit(GearItem gear,KeroseneLampItem lamp) =>
-            lamp && !lamp.IsPaused() && !lamp.m_TurningOff && lamp.m_CurrentFuelLiters.m_Units>0 &&
+        static bool CanBurn(GearItem gear,KeroseneLampItem lamp) =>
+            lamp && (!lamp.IsPaused() || gear==stowPaused || gear==dropPaused) &&
+            !lamp.m_TurningOff && lamp.m_CurrentFuelLiters.m_Units>0;
+
+        static bool DropLit(GearItem gear,KeroseneLampItem lamp) => CanBurn(gear,lamp) &&
             (lamp.IsOn() || gear==droppingBurning || gear==stowedBurning ||
                 (gear==previewBurning && stowing.Count!=0 && stowing.Peek()==gear));
+
+        public static void CaptureGroundPlacement(GearItem gear)
+        {
+            // Only the saved object resolved by the stock placement prefix
+            // can use the native serialized switch to corroborate a preview.
+            placedPreview=gear && gear==previewBurning ? gear : null;
+            CaptureGroundDrop(gear);
+        }
 
         public static void CaptureGroundDrop(GearItem gear)
         {
             if (!ModMain.IsMultiplayer()) return;
             var lamp=LampOf(gear);
             droppingBurning=DropLit(gear,lamp) ? gear : null;
+            dropPaused=gear && (gear==stowPaused || gear==dropPaused) ? gear : null;
+            if (lamp) GroundTrace("capture",$"id={gear.GetInstanceID()} preview={gear==previewBurning} stowed={gear==stowedBurning} on={lamp.IsOn()} paused={lamp.IsPaused()} off={lamp.m_TurningOff} lit={gear==droppingBurning}");
+            else if (previewBurning) GroundTrace("capture-miss",$"preview={previewBurning.GetInstanceID()} item={(gear?gear.name:"missing")}");
             if (previewBurning==gear) EndLampPreview();
         }
 
-        public static void EndGroundDrop() => droppingBurning=null;
+        public static void EndGroundDrop() { placedPreview=droppingBurning=dropPaused=null; }
 
         public static void PrepareGroundDrop(GearItem gear,GearItemSaveDataProxy proxy,ref int style,ref float finish,
                                             string pot,string fire,string recipe)
         {
             var lamp=LampOf(gear);
-            if (!lamp) return;
+            if (!lamp) {
+                if (gear && gear.name==HeldLantern.Gear) GroundTrace("prepare","missing lamp component");
+                return;
+            }
             bool lit=DropLit(gear,lamp);
+            bool corroborate=gear==placedPreview && CanBurn(gear,lamp);
+            int id=gear.GetInstanceID();
             EndGroundDrop();
             if (gear==previewBurning) EndLampPreview();
             try {
-                if (style!=0 || proxy==null || !string.IsNullOrEmpty(pot) || !string.IsNullOrEmpty(fire) || !string.IsNullOrEmpty(recipe)) return;
+                if (style!=0 || proxy==null || !string.IsNullOrEmpty(pot) || !string.IsNullOrEmpty(fire) || !string.IsNullOrEmpty(recipe)) {
+                    GroundTrace("context",$"id={id} style={style} proxy={proxy!=null} cooking={!string.IsNullOrEmpty(pot+fire+recipe)}"); return;
+                }
                 string original=proxy.m_KeroseneLampItemSerialized;
                 if (string.IsNullOrEmpty(original)) {
                     original=lamp.Serialize();
                     if (!string.IsNullOrEmpty(original)) proxy.m_KeroseneLampItemSerialized=original;
                 }
-                if (string.IsNullOrEmpty(original)) return;
+                if (string.IsNullOrEmpty(original)) { GroundTrace("empty-save","id="+id); return; }
                 var saved=Utils.DeserializeObject<KeroseneLampItemSaveDataProxy>(original);
-                if (saved==null) return;
+                if (saved==null) { GroundTrace("native-read","id="+id); return; }
                 long units=saved.m_CurrentFuelLitersProxy.m_Units;
-                if (!GroundLampFuel.TryReadLamp(original,out var inner,out var encoded)) return;
+                if (!GroundLampFuel.TryReadLamp(original,out var inner,out var encoded)) {
+                    var volume=inner?[GroundLampFuel.Volume];
+                    GroundTrace("fuel-json",$"id={id} savedUnits={units} shape={volume?.GetType().Name??"missing"} chars={original.Length}"); return;
+                }
                 // Keep the native payload, including an off-flag written by
                 // unequip. The host-issued pickup tag carries the ground state.
-                if (!lit) {
+                if (!lit && !(corroborate && saved.m_OnProxy)) {
+                    GroundTrace("unlit",$"id={id} savedOn={saved.m_OnProxy} preview={corroborate} paused={lamp.IsPaused()} off={lamp.m_TurningOff}");
                     if (saved.m_OnProxy) { inner["m_OnProxy"]=false; original=inner.ToJsonString(); }
                     proxy.m_KeroseneLampItemSerialized=original;
                     return;
@@ -118,37 +192,42 @@ namespace Carcass.ClientSide
                 double debit=debits.TryGetValue(gear.GetInstanceID(),out var carry) && carry.Gear==gear ? carry.Debit : 0;
                 if (encoded!=units || units!=lamp.m_CurrentFuelLiters.m_Units ||
                     inner.ContainsKey(GroundLampFuel.Burn) || inner.ContainsKey(GroundLampFuel.Debt) ||
-                    !GroundLampFuel.TryDuration(units,rate,debit,out double hours)) return;
+                    !GroundLampFuel.TryDuration(units,rate,debit,out double hours)) {
+                    GroundTrace("fuel-check",$"id={id} json={encoded} native={units} live={lamp.m_CurrentFuelLiters.m_Units} rate={rate} debit={debit}"); return;
+                }
                 inner[GroundLampFuel.Burn]=rate;
                 inner[GroundLampFuel.Debt]=debit;
                 proxy.m_KeroseneLampItemSerialized=inner.ToJsonString();
                 try {
                     if (!GroundLampFuel.TryRead(Utils.SerializeObject(proxy),out _,out var serialized,out var total) ||
                         total!=units || !GroundLampFuel.TryBurn(serialized,total,out long sentRate,out double sentDebit,out _) ||
-                        sentRate!=rate || sentDebit!=debit) return;
+                        sentRate!=rate || sentDebit!=debit) { GroundTrace("packet-check","id="+id); return; }
                     style=PlacedLantern.Deposit;
                 } finally {
                     if (style!=PlacedLantern.Deposit) proxy.m_KeroseneLampItemSerialized=original;
                 }
                 finish=(float)hours;
                 GroundLog($"сдача №{gear.GetInstanceID()} остаток={units} расход/ч={rate}");
-            } catch(Exception e) { GroundLog("ошибка чтения предмета "+e.Message); }
+            } catch(Exception e) { GroundTrace("prepare-error",$"id={id} {e.GetType().Name} {e.Message}"); }
         }
 
         // Called on the one authoritative pickup proxy immediately before native
         // GearItem.Deserialize, even if the local inspect queue delayed the item.
         public static long SettleGroundLamp(GearItem gear,GearItemSaveDataProxy proxy,GearsSync.GearPickedElement data)
         {
-            if (data?.m_GearName!=HeldLantern.Gear || data.m_Style!=PlacedLantern.Pickup || !LampOf(gear) || proxy==null) return -1;
+            if (data?.m_GearName!=HeldLantern.Gear || data.m_Style!=PlacedLantern.Pickup) return -1;
+            if (!LampOf(gear) || proxy==null) { GroundTrace("pickup-target",data.m_GUID); return -1; }
             try {
                 var inner=JsonNode.Parse(proxy.m_KeroseneLampItemSerialized).AsObject();
-                long remaining=(long)inner[GroundLampFuel.Volume]["m_Units"];
+                if (!GroundLampFuel.TryUnits(inner,out long remaining)) { GroundTrace("pickup-json",data.m_GUID); return -1; }
                 double debit=(double)inner[GroundLampFuel.Debt];
-                if (remaining<0 || remaining>GroundLampFuel.MaxUnits || !(debit>=0 && debit<1) || debit>remaining) return -1;
+                if (remaining<0 || remaining>GroundLampFuel.MaxUnits || !(debit>=0 && debit<1) || debit>remaining) {
+                    GroundTrace("pickup-fuel",$"{data.m_GUID} units={remaining} debit={debit}"); return -1;
+                }
                 // Ask the new native lamp for a timestamp in its own save
                 // clock domain. The picker may have a different local epoch.
                 float localHours=PickupHours(gear);
-                if (!float.IsFinite(localHours) || localHours<0) return -1;
+                if (!float.IsFinite(localHours) || localHours<0) { GroundTrace("pickup-clock",data.m_GUID); return -1; }
                 inner["m_HoursPlayed"]=localHours;
                 inner["m_OnProxy"]=remaining>0;
                 inner.Remove(GroundLampFuel.Debt);
@@ -198,9 +277,16 @@ namespace Carcass.ClientSide
 
         public static bool ReadGroundScene(Visual data,NetDataReader reader)
         {
-            if (data.m_GearName!=HeldLantern.Gear || !PlacedLantern.IsWorld(data.m_Style)) return true;
+            if (data.m_GearName!=HeldLantern.Gear) return true;
+            if (!PlacedLantern.IsWorld(data.m_Style)) {
+                GroundTrace("ordinary-visual",$"{data.m_GUID} style={data.m_Style}");
+                return true;
+            }
             if (!reader.TryGetString(out string room) || !reader.TryGetBool(out bool valid) || !reader.TryGetFloat(out float start) ||
-                string.IsNullOrEmpty(room) || groundScene.Room!=room) return false;
+                string.IsNullOrEmpty(room) || groundScene.Room!=room) {
+                GroundTrace("visual-scope",$"{data.m_GUID} room={room} current={groundScene.Room}"); return false;
+            }
+            GroundTrace("visual",$"{data.m_GUID} valid={valid} start={start} finish={data.m_FinishProcessTime}");
             data.m_DroppedTime=start;
             if (!valid) data.m_Style=0;
             else groundScene.Register(data);
@@ -249,7 +335,7 @@ namespace Carcass.ClientSide
 
         public void Defer(Visual data)
         {
-            if (!Current(data)) return;
+            if (!Current(data)) { Harvest.GroundTrace("factory-stale",data.m_GUID); return; }
             int old=pending.FindIndex(v=>v.m_GUID==data.m_GUID);
             if (old>=0) pending[old]=data;
             else { pending.Add(data); Harvest.GroundLog("ожидание модели "+data.m_GUID); }
@@ -260,12 +346,15 @@ namespace Carcass.ClientSide
             var fx=root.transform.Find("FX");
             if (fx && fx.gameObject.activeSelf) fx.gameObject.SetActive(false);
             if (!PlacedLantern.IsWorld(data.m_Style)) { Forget(data.m_GUID); return; }
-            if (!Current(data)) return;
+            if (!Current(data)) { Harvest.GroundTrace("model-stale",data.m_GUID); return; }
             pending.RemoveAll(v=>v.m_GUID==data.m_GUID);
             lights.TryGetValue(data.m_GUID,out var entry);
             if (entry!=null && entry.Root!=root) { Forget(data.m_GUID); entry=null; }
             if (!GroundLampFuel.ClockValid(data.m_DroppedTime) || !(data.m_FinishProcessTime>data.m_DroppedTime &&
-                data.m_FinishProcessTime<=GroundLampFuel.Finish(data.m_DroppedTime,GroundLampFuel.MaxHours))) { Forget(data.m_GUID); return; }
+                data.m_FinishProcessTime<=GroundLampFuel.Finish(data.m_DroppedTime,GroundLampFuel.MaxHours))) {
+                Harvest.GroundTrace("model-interval",$"{data.m_GUID} start={data.m_DroppedTime} finish={data.m_FinishProcessTime}");
+                Forget(data.m_GUID); return;
+            }
             if (entry==null) {
                 var bulb=new GameObject("SkyCoop Ground Lamp");
                 try {
@@ -284,7 +373,7 @@ namespace Carcass.ClientSide
                     entry=new Entry{Root=root,Bulb=light};
                     lights.Add(data.m_GUID,entry);
                 } catch { Object.Destroy(bulb); throw; }
-                Harvest.GroundLog($"модель {data.m_GUID} до {data.m_FinishProcessTime} ч");
+                Harvest.GroundLog($"модель {data.m_GUID} до {data.m_FinishProcessTime} ч часы={hours} active={root.activeInHierarchy}");
             }
             entry.Start=data.m_DroppedTime;
             entry.Finish=data.m_FinishProcessTime;

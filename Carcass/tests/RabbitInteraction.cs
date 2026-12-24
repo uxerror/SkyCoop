@@ -85,12 +85,10 @@ namespace Carcass.ClientSide
             }
             Check(!stale.PerformInteraction() && opened==null && Sent.Count==0,"accepted stale callback before Update");
             Tick();
-            GUI.images.Clear();
-            Draw();
-            Check(focus==winner && LocateInk(rabbitWins ? "ЗАЯЦ" : "ОЛЕН").HasValue,"wrong prompt");
+            Check(focus==winner && chosen.HoverText==(rabbitWins ? "Заяц" : "Олень"),"wrong prompt");
             Input.shift=true;
             Tick(KeyCode.G);
-            Check(opened==winner && native==null,"Shift+G opened the wrong body");
+            Check(opened==null && native==null && Sent.Count==0,"Shift+G started an action");
             Input.shift=false;
             Tick(KeyCode.Backspace);
             Tick();
@@ -181,11 +179,9 @@ namespace Carcass.ClientSide
                 point=new(1,1.9264f,2.91f)};
             surfaces=new[]{floor,box};
             Tick();
-            GUI.images.Clear();
-            Draw();
-            Check(focus==id && LocateInk("ЗАЯЦ").HasValue,"visible floor-assisted rabbit has no prompt");
+            Check(focus==id && view.Interaction.HoverText=="Заяц","visible floor-assisted rabbit has no prompt");
             Tick(KeyCode.G);
-            Check(opened==(live ? null : id) && native==null,"wrong Shift+G action");
+            Check(opened==null && native==null,"wrong Shift+G action");
             Input.shift=false;
             if(!live) Tick(KeyCode.Backspace);
             Tick();
@@ -221,7 +217,7 @@ namespace Carcass.ClientSide
                     GameManager.player.uncachedInstance=true;
                     var id=w.Spawn(false);
                     var replies=w.Capture(()=>RabbitWorld.Interact(id));
-                    Check(replies.Any(m=>m.Op=="carried"),"no host pickup for authored BodyHarvest, notice="+notice);
+                    Check(replies.Any(m=>m.Op=="carried"),"no host pickup for authored BodyHarvest, notice="+HUDMessage.Last);
                     replies.ForEach(Deliver); replies.ForEach(Deliver);
                     var gear=GameManager.player.inventory.Single();
                     var panel=InterfaceManager.bodyPanel;
@@ -245,7 +241,7 @@ namespace Carcass.ClientSide
                 replies.ForEach(Deliver); replies.ForEach(Deliver);
                 Input.shift=true; Tick(KeyCode.G);
                 Check(GameManager.player.inventory.Count==1 && !component.m_HasInitialized && opened==null &&
-                    !session.Bodies.ContainsKey(id) && notice?.Contains("Сервер подтвердил")==true &&
+                    !session.Bodies.ContainsKey(id) && HUDMessage.Last?.Contains("Сервер подтвердил")==true &&
                     !Sent.Any(m=>m.Op=="start"),"ambiguous insertion mutated prefab, retried or opened fallback");
             });
             Scenario("mixed-ground-and-partial",w=>{
@@ -253,10 +249,13 @@ namespace Carcass.ClientSide
                 prefab.gameObject.components.Remove(typeof(BodyHarvest));
                 prefab.m_BodyHarvest=null;
                 RabbitWorld.Interact(id);
-                Check(opened==id && notice?.Contains("земле")==true && Sent.Count==0,"missing direct bitmap fallback: "+notice);
-                var knife=GameManager.bag.tool=new GearItem{name="GEAR_Knife"};
-                Tick(KeyCode.RightArrow); Tick(KeyCode.DownArrow); Tick(KeyCode.RightArrow);
-                Tick(KeyCode.DownArrow); Tick(KeyCode.RightArrow); Tick(KeyCode.KeypadEnter);
+                var panel=InterfaceManager.bodyPanel;
+                Check(opened==id && panel.IsEnabled() && Sent.Count==0,"preflight did not open the stock panel");
+                var knife=panel.selectedTool=new GearItem{name="GEAR_Knife"};
+                Tick();
+                panel.m_MenuItem_Meat.HarvestAmount=new(.25f);
+                panel.m_MenuItem_Hide.HarvestUnits=panel.m_MenuItem_Gut.HarvestUnits=1;
+                panel.OnHarvest();
                 Check(Pending!=null && Pending.Token!=Guid.Empty,"no host lease");
                 w.Wire.Clock+=Pending.Seconds*1000; Time.realtimeSinceStartup+=Pending.Seconds+.2f;
                 Tick();
@@ -266,10 +265,10 @@ namespace Carcass.ClientSide
                     meat.WeightKG.Kg==.25f && meat.GetComponent<FoodItem>().m_CaloriesRemaining==125 && knife.wear==1 &&
                     w.Wire.Views[1].State.Bodies[id].Left.SequenceEqual(new[]{3,0,0,0,0}),"mixed rabbit payout or host balance");
                 RabbitWorld.Interact(id);
-                Check(opened==id && native==null && notice?.Contains("земле")==true && !Sent.Any(m=>m.Op=="pickup"),
+                Check(opened==id && panel.IsEnabled() && panel.m_MenuItem_Meat.HarvestAmountAvailable==new Il2CppTLD.IntBackedUnit.ItemWeight(.75f) && !Sent.Any(m=>m.Op=="pickup"),
                     "partial stock did not open directly");
                 Tick(KeyCode.Backspace); Input.shift=true; Tick(KeyCode.G);
-                Check(opened==id,"Shift+G unavailable without a pickup prefab");
+                Check(opened==null && !panel.IsEnabled(),"shortcut bypassed normal interaction");
             });
             Scenario("stale-focus-and-small-ground-hit",w=>{
                 const string id="00000000-0000-0000-0000-000000000003", scene="RabbitInteractionFixture";
@@ -320,6 +319,13 @@ namespace Carcass.ClientSide
                 FindGround(hit,ref gear,ref target);
                 Check(!target && !view.Interaction.PerformInteraction() && Sent.Count==0,"wall masked by own collider");
                 Physics.centerHits=Array.Empty<Component>();
+                // Supply the selected floor to the physics boundary as well as
+                // the stock postfix, so the callback can raycast it again.
+                var surface=hit;
+                GameManager.camera.transform.position+=new Vector3(0,.15f,0);
+                GameManager.camera.transform.forward=new Ray(GameManager.camera.transform.position,
+                    surface.point-GameManager.camera.transform.position).direction;
+                Physics.surfaces=(r,d)=>SurfaceHits(r,d,new[]{surface});
                 FindGround(hit,ref gear,ref target);
                 Check(target && target.GetComponent<Il2CppTLD.Interactions.SimpleInteraction>().PerformInteraction() &&
                     GameManager.player.inventory.Count==1 && Rules.Save(w.Scene)=="[]","assisted native interaction did not settle disk row");

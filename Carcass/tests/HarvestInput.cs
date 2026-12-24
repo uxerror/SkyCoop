@@ -41,26 +41,22 @@ namespace Carcass.ClientSide
             GameManager.camera=new();
             GameManager.m_IsPaused=GameManager.s_IsGameplaySuspended=false;
             InterfaceManager.immediate=InterfaceManager.cached=false;
+            InterfaceManager.bodyPanel.selectedTool=null;
             CanvasUI.m_ChatIsOpen=uConsole.m_On=Minimalizer.s_LoadingFlag=Physics.obstruction=false;
+            HUDMessage.Last=null;
             ModMain.Client=new();
             ModMain.scene="Lake";
             Enter(ModMain.scene);
             Deliver(new Message {Op="body",Scene="Lake",Body=new Body { Id=rabbitId,Prefab=prefab,
                 Version=1,Left=Species.Stock(prefab),Pose=new float[]{0,0,1,0,0,0,1} }});
             Tick();
-            Check(focus==rabbitId,"fixture missing G prompt");
+            Check(focus==rabbitId,"fixture missing focus");
         }
-        static void OpenRabbit()
+        static Message RequestMeat()
         {
-            Input.shift=true;
-            try { Tick(KeyCode.G); } finally { Input.shift=false; }
-            Check(opened==rabbitId,"Shift+G did not open rabbit");
-        }
-        static Message RequestMeat(KeyCode enter=KeyCode.KeypadEnter)
-        {
-            OpenRabbit();
-            Tick(KeyCode.RightArrow);
-            Tick(enter);
+            var p=GroundMenu();
+            p.m_MenuItem_Meat.HarvestAmount=new(.25f);
+            p.OnHarvest();
             return Sent.Last(m=>m.Op=="start");
         }
         static Message Accept(Message request)
@@ -81,19 +77,13 @@ namespace Carcass.ClientSide
             return new Message {Op="grant",Scene="Lake",Id=rabbitId,Action=req.Action,Token=ack.Token,
                 Version=ack.Version,Take=req.Take};
         }
-        static bool PromptPainted()
-        {
-            GUI.images.Clear();
-            Draw();
-            return LocateInk("SHIFT").HasValue;
-        }
         static int InputTests()
         {
             Install();
             int failed=0;
             void Scenario(string name, Action test) {
                 try {
-                    Logger.errors.Clear(); Fixture(); test();
+                    Logger.errors.Clear(); Fixture("WILDLIFE_Stag"); test();
                     Check(Logger.errors.Count==0,string.Join("\n",Logger.errors));
                     Console.WriteLine("GREEN "+name);
                 } catch(Exception e) { failed++; Console.WriteLine("RED "+name+" — "+e.Message); }
@@ -101,20 +91,13 @@ namespace Carcass.ClientSide
             Scenario("stone retained after inspect, repeated Backspace, movement ownership",()=>{
                 var p=GameManager.player;
                 for(int i=0;i<3;i++) {
-                    OpenRabbit(); Tick(KeyCode.Backspace); Tick();
+                    GroundMenu(); Tick(KeyCode.Backspace); Tick();
                     Check(opened==null && focus==rabbitId && p.GetControlMode()==PlayerControlMode.Normal,"failed to close");
                 }
                 Check(p.modeWrites==0,$"harvest wrote global mode {p.modeWrites} times");
             });
-            Scenario("second G cancels once, no same-frame reopen",()=>{
-                OpenRabbit(); Update(); Check(opened==rabbitId,"read opening edge twice");
-                Tick(KeyCode.G); Check(opened==null,"second G did not close");
-                Update();
-                Check(opened==null && Sent.Count==0,"G edge left menu open");
-                Tick(); OpenRabbit();
-            });
             Scenario("foreign lock acquired during selection",()=>{
-                OpenRabbit(); GameManager.player.mode=PlayerControlMode.Locked;
+                GroundMenu(); GameManager.player.mode=PlayerControlMode.Locked;
                 Tick(KeyCode.Backspace); Tick();
                 Check(opened==null && focus==null && GameManager.player.mode==PlayerControlMode.Locked,"released foreign lock");
             });
@@ -124,46 +107,48 @@ namespace Carcass.ClientSide
                 Check(opened==rabbitId,"look cancelled work");
                 GameManager.location.position=new(0.5f,0,0); Tick();
                 Check(opened==null && Sent.Single(m=>m.Op=="cancel").Token==ack.Token,"movement did not cancel lease");
-                GameManager.camera.transform.forward=default; Tick(); OpenRabbit();
+                GameManager.camera.transform.forward=default; Tick(); GroundMenu();
                 GameManager.location.position=new(0,0,5); Tick(); Tick();
-                Check(opened==null && focus==null && !PromptPainted(),"out-of-range prompt");
+                Check(opened==null && focus==null,"out-of-range prompt");
             });
-            Scenario("repaint and G respect inspect, controller, chat, pause and panel ownership",()=>{
+            Scenario("interaction respects inspect, controller, chat, pause and panel ownership",()=>{
                 foreach(var set in new Action<bool>[] {v=>GameManager.player.inspecting=v,
                     v=>GameManager.player.controller=!v,v=>CanvasUI.m_ChatIsOpen=v,v=>uConsole.m_On=v,
                     v=>GameManager.m_IsPaused=v,v=>InterfaceManager.immediate=v,v=>GameManager.condition.dead=v,
                     v=>Minimalizer.s_LoadingFlag=v,v=>GameManager.s_IsGameplaySuspended=v,
                     v=>ModMain.Client.m_IsReady=!v}) {
-                    Tick(); Check(PromptPainted(),"missing valid prompt");
-                    set(true); Check(!PromptPainted(),"stale G on repaint");
-                    Tick(KeyCode.G); Check(opened==null && !PromptPainted(),"invalid G");
+                    Tick(); Check(focus==rabbitId,"missing valid target");
+                    set(true);
+                    Views[rabbitId].Interaction.PerformInteraction();
+                    Tick(); Check(opened==null && focus==null && Sent.Count==0,"interaction bypassed control guard");
                     set(false);
                 }
                 GameManager.camera=null; Tick();
-                Check(focus==null && !PromptPainted(),"stale aim without camera");
+                Check(focus==null,"stale aim without camera");
             });
             Scenario("Esc belongs to game",()=>{
-                OpenRabbit(); Tick(KeyCode.Escape); Check(opened==rabbitId,"raw Escape closed menu");
+                GroundMenu(); Tick(KeyCode.Escape); Check(opened==rabbitId,"raw Escape closed menu");
                 GameManager.m_IsPaused=true; Tick(); Check(opened==null && GameManager.m_IsPaused,"pause ownership");
             });
             Scenario("main Enter belongs to exactly one UI",()=>{
-                OpenRabbit();
-                Tick(KeyCode.RightArrow); Tick(KeyCode.Return);
+                var p=GroundMenu();
+                p.m_MenuItem_Meat.HarvestAmount=new(.25f);
+                Tick(KeyCode.Return);p.OnHarvest();
                 Check(!CanvasUI.m_ChatIsOpen && Sent.Count(m=>m.Op=="start")==1,"Enter opened chat while starting work");
                 GameManager.m_IsPaused=true; Tick(); Check(opened==null && GameManager.m_IsPaused,"pause ownership");
                 GameManager.m_IsPaused=false; Tick(KeyCode.Return);
                 Check(CanvasUI.m_ChatIsOpen,"ordinary Return no longer opens chat");
             });
-            Scenario("cached HUD sample after stone inspect, G Enter Backspace then walk",()=>{
+            Scenario("cached HUD sample after stone inspect, panel close then walk",()=>{
                 InterfaceManager.cached=true;
-                OpenRabbit(); Tick(KeyCode.Return); Tick(KeyCode.Backspace); Tick();
-                Check(focus==rabbitId && PromptPainted() && GameManager.player.mode==PlayerControlMode.Normal,"prompt did not return");
+                GroundMenu(); Tick(KeyCode.Return); Tick(KeyCode.Backspace); Tick();
+                Check(focus==rabbitId && GameManager.player.mode==PlayerControlMode.Normal,"prompt did not return");
                 // MenuHook.InputManager_ProcessInput skips the native update while
                 // chat is open. Its two movement postfixes then return Vector2.zero.
                 Check(!CanvasUI.m_ChatIsOpen && GameManager.player.controller,"G prompt returned with gameplay input blocked");
-                Physics.obstruction=true; Check(!PromptPainted(),"stale prompt through obstruction");
+                Physics.obstruction=true; Tick(); Check(focus==null,"stale prompt through obstruction");
                 Physics.obstruction=false; GameManager.location.position=new(0,0,6);
-                Check(!PromptPainted(),"stale prompt after leaving reach");
+                Tick(); Check(focus==null,"stale target after leaving reach");
             });
             Scenario("request timeout, late start cancelled, active disconnect clears UI",()=>{
                 var req=RequestMeat(); Time.realtimeSinceStartup+=11; Tick(); Tick();
@@ -171,11 +156,11 @@ namespace Carcass.ClientSide
                 var late=Accept(req);
                 Check(Sent.Single(m=>m.Op=="cancel").Token==late.Token,"late start leaked lease");
                 Accept(RequestMeat()); ModMain.Client.m_HostEndPoint.ConnectionState=ConnectionState.Disconnected;
-                Tick(); Check(session==null && opened==null && !PromptPainted(),"disconnect retained UI");
+                Tick(); Check(session==null && opened==null,"disconnect retained UI");
             });
             Scenario("pre-finish tool loss cancels without spending",()=>{
-                GameManager.bag.tool=new(); OpenRabbit(); Tick(KeyCode.DownArrow); Tick(KeyCode.RightArrow);
-                Tick(KeyCode.KeypadEnter); var ack=Accept(Sent.Single());
+                var p=GroundMenu(); p.selectedTool=GameManager.bag.tool=new GearItem{name="GEAR_Knife"};
+                p.m_MenuItem_Hide.HarvestUnits=1;p.OnHarvest(); var ack=Accept(Sent.Single());
                 GameManager.bag.tool.worn=true; Tick();
                 Check(opened==null && Sent.Last().Op=="cancel" && Sent.Last().Token==ack.Token &&
                     GameManager.player.inventory.Count==0 && GameManager.hunger.charged==0,"tool loss consumed work");
@@ -193,7 +178,7 @@ namespace Carcass.ClientSide
                     !Sent.Any(m=>m.Op=="cancel"),"commit stole controls or cancelled");
             });
             Scenario("finish timeout releases menu, late grant preserves newer selection",()=>{
-                var grant=Commit(); Time.realtimeSinceStartup+=20; Tick(); Tick(); OpenRabbit();
+                var grant=Commit(); Time.realtimeSinceStartup+=20; Tick(); Tick(); GroundMenu();
                 var wrong=Guid.NewGuid(); var correct=grant.Token; grant.Token=wrong; Deliver(grant);
                 Check(GameManager.player.inventory.Count==0,"wrong late token granted");
                 grant.Token=correct; Deliver(grant); Deliver(grant);
@@ -206,7 +191,7 @@ namespace Carcass.ClientSide
             });
             Scenario("bounded transition snapshots, idle frames stay quiet",()=>{
                 int count()=>Logger.messages.Count(s=>s.StartsWith("Carcass input "));
-                for(int i=0;i<100;i++) {OpenRabbit(); Tick(KeyCode.Backspace); Tick();}
+                for(int i=0;i<100;i++) {GroundMenu(); Tick(KeyCode.Backspace); Tick();}
                 int transitions=count();
                 for(int i=0;i<100;i++) Tick();
                 Check(count()==transitions && transitions>0 && transitions<=80,"unbounded diagnostics");

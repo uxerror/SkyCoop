@@ -72,13 +72,14 @@ class Audit
             "AnimalEntity::Update","AnimalEntity::CanDespawn","AnimalEntity::Damage","ScenesDataManager::SendAllGears","Server::Update","Server::ExecutePacketEvent",
             "ServerHandle::ClientSendGear","ServerHandle::ClientPickUpGear","ServerSend::SendGearVisual","Timeline::UpdateEverySecond","ServerHandle::ClientHoldingGear","PlayersDataManager::PlayerChangeGear","PlayerData::SetGameplayState",
             "PlayersDataManager::PlayerChangeScene","PlayersDataManager::OnPlayerDisconnect");
-        Compare(game+"/Mods/SkyCoopClient.dll",client,"PlayerManager_FindInteractiveObject::Postfix","BaseAiHook::Update","SpawnRegion_Stun::Prefix","BodyHarvest_Awake::Postfix","Client::ExecutePacketEvent","ModMain::OnGUI","ModMain::OnUpdate",
+        Compare(game+"/Mods/SkyCoopClient.dll",client,"PlayerManager_FindInteractiveObject::Postfix","BaseAiHook::Update","SpawnRegion_Stun::Prefix","BodyHarvest_Awake::Postfix","Client::ExecutePacketEvent","ModMain::OnUpdate",
             "ModMain::OnInitializeMelon","ModMain::OnApplicationQuit","PlayersManager::GetCurrentAction","Minimalizer::OnStartedLoading","Client::Dispose","ClientSend::SendNewScene",
             "GearItem_Drop::Prefix","GearItem_Drop::Postfix","PlayerManager_PlaceMeshInWorld::Prefix","PlayerManager_PlaceMeshInWorld::Postfix",
             "GearsSync::SendDropItem","GearsSync::HandleGearDropped","GearsSync::HandleGearRemove","GearsSync::ProcessGearPickUpQueue","ClientHandle::ServerUpdateInGameTime","ClientHandle::ClientSendGear",
             "NetworkPlayer::LoadEquipment","NetworkPlayer::SetGear","NetworkPlayer::SetVisibile","NetworkPlayer::LateUpdate","PlayersManager::UpdateLocalPlayer");
         Dispatch(server,"SkyCoopServer.Server",4); Dispatch(client,"SkyCoop.Client",2);
-        Wired(client,"ModMain","OnGUI","Harvest::Draw");
+        Check(view.GetType("Carcass.ClientSide.BitmapCard")==null && !Methods(view).Values.Any(m=>
+            m.Body.Instructions.Any(i=>i.Operand is string text && text.Contains("Shift+G"))),"harvest fallback still present");
         Wired(client,"ModMain","OnUpdate","Harvest::Update","LiteNetManager::PollEvents","Server::Update");
         Wired(client,"ModMain","OnInitializeMelon","Harvest::Install");
         Wired(client,"ClientSend","SendNewScene","Harvest::Enter");
@@ -89,8 +90,8 @@ class Audit
         Wired(view,"Harvest","Install","Harmony::PatchAll");
         Wired(view,"Harvest","Shutdown","Harvest::Reset");
         Wired(view,"Harvest","Update","Harvest::Frame");
-        Wired(view,"GroundInteract","Prefix","Harvest::RequestRabbit","Harvest::StillInFocus","Harvest::OpenNative");
-        Wired(view,"Harvest","Frame","BodyView::Create","Harvest::StartWork","ClientSession::Finish","Harvest::Send");
+        Wired(view,"GroundInteract","Prefix","Harvest::RequestRabbit","Harvest::StillInFocus","Harvest::OpenGroundPanel");
+        Wired(view,"Harvest","Frame","BodyView::Create","ClientSession::Finish","Harvest::Send");
         Wired(view,"Harvest","StartWork","Work::.ctor","BodyView::ResolveLoot","Harvest::Send");
         Wired(view,"Work",".ctor","ClientSession::Start");
         Wired(view,"Harvest","Send","Client::SendToHost");
@@ -190,9 +191,19 @@ class Audit
             }
         var place=M(client,"PlayerManager_PlaceMeshInWorld","Prefix");
         var drop=M(client,"GearItem_Drop","Prefix");
-        var capture=Calls(place).Single(r=>r.Name=="CaptureGroundDrop");
+        var capture=Calls(place).Single(r=>r.Name=="CaptureGroundPlacement");
         Check(capture.Parameters.Single().ParameterType.FullName=="Il2Cpp.GearItem" &&
-            Calls(drop).Any(r=>r.FullName==capture.FullName),"placement capture signatures");
+            Calls(drop).Any(r=>r.Name=="CaptureGroundDrop" && r.Parameters.Single().ParameterType.FullName=="Il2Cpp.GearItem"),"placement capture signatures");
+        var sender=Calls(M(client,"GearsSync","SendDropItem")).Select(r=>r.Name).ToList();
+        int save=sender.IndexOf("Serialize"), prepare=sender.IndexOf("PrepareGroundDrop");
+        Check(save>=0 && prepare==save+1 && sender[prepare+1]=="SerializeObject" && sender.IndexOf("SendGear")>prepare,
+            "ground admission must run on the stock serialized proxy before send");
+        var placePost=Calls(M(client,"PlayerManager_PlaceMeshInWorld","Postfix")).Select(r=>r.Name).ToList();
+        Check(placePost.IndexOf("SendDropItem")>=0 && placePost.Last()=="EndGroundDrop","placement cleanup before send");
+        Wired(view,"LampPlacementCancel","Prefix","Harvest::EndLampPreview","Harvest::EndGroundDrop");
+        var pause=M(view,"LampPause","Prefix").DeclaringType.CustomAttributes.Single(a=>a.AttributeType.Name=="HarmonyPatch");
+        Check(((TypeReference)pause.ConstructorArguments[0].Value).Name=="KeroseneLampItem" &&
+            (string)pause.ConstructorArguments[1].Value=="PauseLight","placement pause hook");
         var replay=M(client,"GearsSync","HandleGearDropped").Body.Instructions;
         foreach(var finish in replay.Where(i=>i.OpCode==OpCodes.Stfld && i.Operand is FieldReference f && f.Name=="m_FinishProcessAt")) {
             Check(finish.Next.OpCode==OpCodes.Ldloc_0 && finish.Next.Next.OpCode==OpCodes.Ldarg_0 &&

@@ -92,14 +92,14 @@ namespace Carcass.ClientSide
 
         static void WrongRabbitReplies(Message expected)
         {
-            var before=notice;
+            var before=HUDMessage.Last;
             foreach(var op in new[]{"carried","rabbit-denied"})
                 foreach(Action<Message> change in new Action<Message>[] { m=>m.Id=Guid.NewGuid().ToString(),
                     m=>m.Action=Guid.NewGuid(), m=>m.Token=Guid.NewGuid(), m=>m.Version++, m=>m.Scene="Other" }) {
                     var wrong=RabbitWireTest.Reply(expected,op);
                     change(wrong); Deliver(wrong);
                 }
-            Check(GameManager.player.inventory.Count==0 && notice==before,"mismatched rabbit reply had an effect");
+            Check(GameManager.player.inventory.Count==0 && HUDMessage.Last==before,"mismatched rabbit reply had an effect");
         }
 
         static void LateRabbit(RabbitWorld w,bool kill,bool snapshot)
@@ -154,13 +154,13 @@ namespace Carcass.ClientSide
             if(!kill) PassDeadline();
             WrongRabbitReplies(replies.Last());
             replies.ForEach(Deliver);
-            Check(!GameManager.player.inventory.Any() && !GameManager.player.m_ItemInHands && notice!=null && noticeEnd>Now,
+            Check(!GameManager.player.inventory.Any() && !GameManager.player.m_ItemInHands && HUDMessage.Last!=null,
                 "missing failure notice after "+string.Join(", ",replies.Select(m=>m.Op)));
-            var end=noticeEnd;
+            var end=HUDMessage.Count;
             Tick();
             replies.ForEach(Deliver);
             Deliver(RabbitWireTest.Reply(replies.Last(),"carried"));
-            Check(noticeEnd==end && !GameManager.player.inventory.Any(),"denial or grant replay after failure");
+            Check(HUDMessage.Count==end && !GameManager.player.inventory.Any(),"denial or grant replay after failure");
         }
 
         static void DeniedPickupThenRetry(RabbitWorld w)
@@ -176,7 +176,7 @@ namespace Carcass.ClientSide
             var retry=w.Capture(w.Prepare(id,false));
             Check(retry[0].Op=="carried" && retry[0].Action!=denial.Action,"retry was not debited");
             Deliver(denial);
-            Check(notice!=null && noticeEnd>Now,"missing notice for the first pickup");
+            Check(HUDMessage.Last!=null,"missing notice for the first pickup");
             Deliver(denial);
             Deliver(RabbitWireTest.Reply(denial,"carried"));
             Check(!GameManager.player.inventory.Any(),"denied pickup paid on replay");
@@ -216,7 +216,7 @@ namespace Carcass.ClientSide
                 PassDeadline();
             }
             RabbitWorld.Interact(ids[8]);
-            Check(Sent.Count(m=>m.Op=="pickup")==8 && Rules.Save(w.Scene).Contains(ids[8]) && notice!=null && noticeEnd>Now,
+            Check(Sent.Count(m=>m.Op=="pickup")==8 && Rules.Save(w.Scene).Contains(ids[8]) && HUDMessage.Last!=null,
                 "client submitted beyond capacity or did not explain the refusal");
             Deliver(unpaid[0]);
             RabbitWorld.Interact(ids[8]);

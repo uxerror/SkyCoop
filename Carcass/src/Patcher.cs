@@ -112,7 +112,7 @@ class Patcher
         var place=Method(gears+"/PlayerManager_PlaceMeshInWorld","Prefix");
         var resolved=place.Body.Instructions.First(i=>i.Operand is GenericInstanceMethod r &&
             r.Name=="GetComponent" && r.GenericArguments[0].Name=="GearItem").Next;
-        Before(place,resolved.Next,I(Ldloc_3),CallHook("CaptureGroundDrop"));
+        Before(place,resolved.Next,I(Ldloc_3),CallHook("CaptureGroundPlacement"));
         foreach(var owner in new[]{"GearItem_Drop","PlayerManager_PlaceMeshInWorld"})
             AtReturn(Method(gears+"/"+owner,"Postfix"),CallHook("EndGroundDrop"));
 
@@ -232,7 +232,6 @@ class Patcher
         Prefix(update,I(Ldarg_0),CallHook("HeldPresentation"),Instruction.Create(Brfalse,update.Body.Instructions[0]),I(Ret));
         Dispatch(Method("SkyCoop.Client","ExecutePacketEvent"),Ldarg_0,Ldarg_1);
         AtReturn(Method("SkyCoop.PlayersManager","GetCurrentAction"),CallHook("Activity"));
-        Prefix(Method("SkyCoop.ModMain","OnGUI"),CallHook("Draw"));
         Prefix(Method("SkyCoop.ModMain","OnUpdate"),CallHook("Update"));
         AtReturn(Method("SkyCoop.ModMain","OnInitializeMelon"),I(Ldarg_0),CallHook("Install"));
         Prefix(Method("SkyCoop.Client","Dispose"),CallHook("Reset"));

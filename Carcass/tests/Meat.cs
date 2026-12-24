@@ -16,27 +16,21 @@ namespace Carcass.ClientSide
                 prefab.m_FoodItem=null;
                 prefab.m_FoodWeight=null;
                 var authored=prefab.gameObject.GetComponent<FoodWeight>();
-                foreach(var (units,hide,guts,bitmap) in new[]{(1,0,0,false),(4,0,0,true),(18,0,0,false),
+                foreach(var (units,hide,guts,hands) in new[]{(1,0,0,false),(4,0,0,true),(18,0,0,false),
                         (18,1,0,false),(18,1,2,false),(32,0,0,false)}) {
                     Fixture("WILDLIFE_Stag");
                     authored.m_CaloriesPerKG=713;
                     var knife=GameManager.bag.tool=new GearItem{name="GEAR_Knife"};
-                    if(bitmap) {
-                        OpenRabbit();
-                        for(int i=0;i<units;i++) Tick(KeyCode.RightArrow);
-                        Tick(KeyCode.KeypadEnter);
-                    } else {
-                        var p=GroundMenu();
-                        Check(p.m_BodyHarvest.m_MeatPrefab==prefab.gameObject,"native meat row bound to incorrect prefab");
-                        p.selectedTool=knife;
-                        p.m_MenuItem_Meat.HarvestAmount=new(units/4f);
-                        p.m_MenuItem_Hide.HarvestUnits=hide;
-                        p.m_MenuItem_Gut.HarvestUnits=guts;
-                        p.OnHarvest();
-                    }
+                    var p=GroundMenu();
+                    Check(p.m_BodyHarvest.m_MeatPrefab==prefab.gameObject,"native meat row bound to incorrect prefab");
+                    p.selectedTool=hands ? null : knife;
+                    p.m_MenuItem_Meat.HarvestAmount=new(units/4f);
+                    p.m_MenuItem_Hide.HarvestUnits=hide;
+                    p.m_MenuItem_Gut.HarvestUnits=guts;
+                    p.OnHarvest();
                     var request=Sent.SingleOrDefault();
                     Check(request?.Op=="start" && request.Take.SequenceEqual(new[]{units,hide,guts,0,0}),
-                        $"Stag {units}/4 kg, authored FoodItem and FoodWeight, both caches null: expected start, got {request?.Op??"no packet"}; notice={notice}");
+                        $"Stag {units}/4 kg, authored FoodItem and FoodWeight, both caches null: expected start, got {request?.Op??"no packet"}; notice={HUDMessage.Last}");
                     Check(GameManager.player.inventory.Count==0 && knife.wear==0,"precheck spawned or charged");
                     var ack=Accept(request);
                     authored.m_CaloriesPerKG=0; // the quote must survive through grant
@@ -58,8 +52,8 @@ namespace Carcass.ClientSide
                     }
                     Check(prefab.WeightKG.Kg==0 && prefab.gameObject.GetComponent<FoodItem>().m_CaloriesTotal==0 &&
                         prefab.m_FoodItem==null && prefab.m_FoodWeight==null,"shared prefab modified");
-                    Check(knife.wear==(bitmap?0:1) && GameManager.hunger.charged==ack.Seconds*1.5f,"incorrect cost");
-                    Console.WriteLine($"GREEN Stag {units/4f} kg hide={hide} guts={guts} bitmap={bitmap}, exact portions at 713 kcal/kg");
+                    Check(knife.wear==(hands?0:1) && GameManager.hunger.charged==ack.Seconds*1.5f,"incorrect cost");
+                    Console.WriteLine($"GREEN Stag {units/4f} kg hide={hide} guts={guts} hands={hands}, exact portions at 713 kcal/kg");
                 }
                 MeatFallbacks(prefab);
                 MeatStock(saves,prefab);
@@ -146,10 +140,10 @@ namespace Carcass.ClientSide
             var other=wire.Views[1].State;
             void Reject(string reason) {
                 p.OnHarvest();
-                Check(notice?.Contains(reason)==true && work==null && Sent.Count==0 && p.IsEnabled() &&
+                Check(HUDMessage.Last?.Contains(reason)==true && work==null && Sent.Count==0 && p.IsEnabled() &&
                     knife.wear==0 && GameManager.player.inventory.Count==0 && GameManager.hunger.charged==0 &&
                     other.Bodies[stag.m_GUID].Version==1 && other.Bodies[stag.m_GUID].Left.SequenceEqual(new[]{32,1,2,0,0}),
-                    "invalid metadata reserved stock or charged player: "+notice);
+                    "invalid metadata reserved stock or charged player: "+HUDMessage.Last);
             }
             p.m_MenuItem_Meat.HarvestAmount=new(4.5f);
             p.m_MenuItem_Hide.HarvestUnits=1;

@@ -115,6 +115,69 @@ namespace Carcass.ClientSide
 {
     public static partial class Harvest
     {
+        static int Native36Tests()
+        {
+            Install();
+            int failures=0;
+            void Scenario(string name,string species,Action run) {
+                Fixture(species);
+                try { run(); Console.WriteLine("GREEN "+name); }
+                catch(Exception e) { failures++;Console.WriteLine("RED "+name+" — "+e.Message); }
+            }
+            void Remaining(params int[] left) {
+                var b=session.Bodies[rabbitId];
+                Deliver(new Message{Op="body",Scene=session.Scene,Body=new Body{
+                    Id=b.Id,Prefab=b.Prefab,Pose=b.Pose,Version=b.Version+1,Left=left}});
+                Tick();
+            }
+            Scenario("removed shortcut","WILDLIFE_Stag",()=>{
+                Input.shift=true;Tick(KeyCode.G);Input.shift=false;
+                Check(opened==null && native==null && Sent.Count==0,"Shift+G still opens selection");
+                var p=GroundMenu();Tick(KeyCode.G);
+                Check(p.IsEnabled(),"G closed the stock panel");
+            });
+            Scenario("partial ground rabbit","WILDLIFE_Rabbit",()=>{
+                Remaining(2,0,1,0,0);
+                var p=GroundMenu();
+                Check(p.m_MenuItem_Meat.HarvestAmountAvailable==new ItemWeight(.5f) &&
+                    p.m_MenuItem_Hide.HarvestUnitsAvailable==0 && Sent.Count==0,"partial stock or unexpected pickup");
+            });
+            Scenario("unavailable whole pickup","WILDLIFE_Rabbit",()=>{
+                var prefab=BodyView.RabbitGear();
+                var component=prefab.GetComponent<BodyHarvest>();
+                var wildlife=AssetManager.GetAssetFromGame<GameObject>("WILDLIFE_Rabbit");
+                var aiBody=wildlife.GetComponent<BodyHarvest>();
+                prefab.gameObject.components.Remove(typeof(BodyHarvest));
+                wildlife.components.Remove(typeof(BodyHarvest));
+                try { var p=GroundMenu(); Check(Sent.Count==0 && p.m_MenuItem_Meat.HarvestAmountAvailable==new ItemWeight(1),
+                    "unavailable pickup submitted a request or lost stock"); }
+                finally {
+                    prefab.gameObject.components[typeof(BodyHarvest)]=component;
+                    wildlife.components[typeof(BodyHarvest)]=aiBody;
+                }
+            });
+            foreach(var (species,slot,part) in new[]{("WILDLIFE_Ptarmigan",3,"GEAR_PtarmiganFeathers"),("WILDLIFE_CougarA",4,"GEAR_CougarClaw")})
+                Scenario("native "+part,species,()=>{
+                    var left=new int[5];left[slot]=slot==3?4:1;Remaining(left);
+                    var p=GroundMenu();
+                    Check(p.m_MenuItem_Hide.HarvestUnitsAvailable==left[slot] && p.m_BodyHarvest.m_HidePrefab.name==part,
+                        "extra missing from native units row");
+                    p.m_MenuItem_Hide.HarvestUnits=1;
+                    if(slot==4) {
+                        p.OnHarvest();Check(Sent.Count==0,"claw without blade");
+                        p.selectedTool=new GearItem{name="GEAR_Knife"};
+                    }
+                    p.OnHarvest();var req=Sent.Single();var ack=Accept(req);
+                    Check(req.Take[slot]==1 && req.Take.Sum()==1,"native row debited wrong slot");
+                    Time.realtimeSinceStartup+=ack.Seconds+.2f;Tick();
+                    var grant=new Message{Op="grant",Scene=req.Scene,Id=req.Id,Action=req.Action,Token=ack.Token,
+                        Version=ack.Version,Take=req.Take};
+                    Deliver(grant);Deliver(grant);
+                    Check(GameManager.player.inventory.Single().name==part,"extra lost or paid twice");
+                });
+            return failures==0?0:42;
+        }
+
         static int GroundProbe()
         {
             Install(); Fixture("WILDLIFE_Moose");
@@ -159,7 +222,7 @@ namespace Carcass.ClientSide
             Check(p.IsEnabled() && p.m_BodyHarvest,"ground interaction did not bind native panel");
             var template=BodyView.HarvestTemplate(session.Bodies[opened]);
             Check(p.m_BodyHarvest.enabled && p.m_BodyHarvest.gameObject.activeSelf &&
-                p.m_BodyHarvest!=template && template.m_CanQuarter,"template mutated or inactive selection");
+                p.m_BodyHarvest!=template && (!template || !template.m_HasInitialized),"template mutated or inactive selection");
             Check(p.m_MenuItem_Meat.m_HarvestWeightIncrements==new ItemWeight(.25f),"wrong native increment");
             return p;
         }
@@ -228,12 +291,45 @@ namespace Carcass.ClientSide
             wire.Clock+=other.Pending.Seconds*1000;
             wire.Request(1,other.Finish());
             Tick(); Views[partial.m_GUID].Interaction.PerformInteraction();
-            Check(opened==partial.m_GUID && native==null && carry==null && notice.Contains("земле"),"partial refilled by pickup");
+            Check(opened==partial.m_GUID && native!=null && carry==null,"partial refilled by pickup");
             Tick(KeyCode.Backspace);
             Input.shift=true; Tick(KeyCode.G); Input.shift=false;
-            Check(opened==partial.m_GUID && session.Bodies[opened].Left[0]==3,"partial lost bitmap stock");
+            Check(opened==null && session.Bodies[partial.m_GUID].Left[0]==3,"shortcut reopened partial stock");
             Close("fixture"); Reset();
-            Console.WriteLine("GREEN production rabbit client/server dispatch, native pickup and decisions at wrapper boundary, delayed callbacks, saved dead pickup, vanilla inventory callback and partial fallback");
+            Console.WriteLine("GREEN production rabbit client/server dispatch, native pickup and decisions at wrapper boundary, delayed callbacks, saved dead pickup, vanilla inventory callback and partial ground panel");
+        }
+
+        static void NativeExtraStock(string saves)
+        {
+            foreach(var species in new[]{"WILDLIFE_CougarA","WILDLIFE_Ptarmigan"}) {
+                var world=new RabbitWorld(System.IO.Path.Combine(saves,species));
+                var animal=Baseline.Animal(world.Scene,species);
+                animal.Damage(world.Host,world.Scene,100);
+                var knife=new GearItem{name="GEAR_Knife"};
+                var left=Species.Stock(species);
+                foreach(int slot in species=="WILDLIFE_CougarA" ? new[]{1,4} : new[]{3,3}) {
+                    var panel=GroundMenu();
+                    Check(panel.m_MenuItem_Hide.HarvestUnitsAvailable==left[slot],"wrong available count after reopen");
+                    panel.selectedTool=slot==3 ? null : knife;
+                    panel.m_MenuItem_Hide.HarvestUnits=1;
+                    panel.OnHarvest();
+                    Check(Pending!=null && Pending.Token!=Guid.Empty && Pending.Take[slot]==1,"extra row failed to reserve");
+                    int seconds=Pending.Seconds;
+                    var replies=world.Capture(()=>{
+                        world.Wire.Clock+=seconds*1000;
+                        Time.realtimeSinceStartup+=seconds+.2f;
+                        Tick();
+                    });
+                    replies.ForEach(Deliver); Deliver(replies.Single(m=>m.Op=="grant"));
+                    left[slot]--;
+                    Check(world.Wire.Views[1].State.Bodies[animal.m_GUID].Left.SequenceEqual(left),"observer stock differs from grant");
+                }
+                var items=GameManager.player.inventory.Select(g=>g.name).ToArray();
+                Check(items.SequenceEqual(species=="WILDLIFE_CougarA" ? new[]{"GEAR_CougarHide","GEAR_CougarClaw"} :
+                    new[]{"GEAR_PtarmiganFeathers","GEAR_PtarmiganFeathers"}) && knife.wear==(species=="WILDLIFE_CougarA"?2:0),
+                    "wrong items, wear or duplicate grant");
+            }
+            Console.WriteLine("GREEN stock count row, real host debits, cougar hide then claw, partial down, single payouts");
         }
 
         static void NativeWire(string saves)
@@ -259,12 +355,12 @@ namespace Carcass.ClientSide
             var p=GroundMenu();
             p.localEffects=0;
             p.m_MenuItem_Meat.HarvestAmount=new(.251f); p.OnHarvest();
-            Check(work==null && Sent.Count==0 && notice.Contains("0,25"),"inexact weight accepted silently");
+            Check(work==null && Sent.Count==0 && HUDMessage.Last.Contains("0,25"),"inexact weight accepted silently");
             p.m_MenuItem_Meat.HarvestAmount=new(4.25f); p.OnHarvest();
             p.m_MenuItem_Meat.HarvestAmount=new(.25f); p.m_MenuItem_Gut.HarvestUnits=3; p.OnHarvest();
             Check(Sent.Count==0,"amount above remaining stock accepted");
             p.m_MenuItem_Gut.HarvestUnits=0; p.m_MenuItem_Hide.HarvestUnits=1; p.OnHarvest();
-            Check(Sent.Count==0 && notice.Contains("нож"),"native bare hands substituted for a blade");
+            Check(Sent.Count==0 && HUDMessage.Last.Contains("нож"),"native bare hands substituted for a blade");
             p.m_MenuItem_Hide.HarvestUnits=0;
             p.OnHarvest(); p.OnHarvest();
             Check(Pending!=null && Pending.Token!=Guid.Empty && Sent.Count==1,"native double confirmation");
@@ -303,7 +399,7 @@ namespace Carcass.ClientSide
             Check(p.m_MenuItem_Meat.HarvestAmountAvailable==new ItemWeight(8),"deer stock");
             p.m_MenuItem_Gut.HarvestUnits=1;
             wire.Begin(1,other.Bodies[deer.m_GUID],new[]{0,0,1,0,0});
-            Check(!p.IsEnabled() && opened==null && notice.Contains("Остаток"),"stale native selection remained active");
+            Check(!p.IsEnabled() && opened==null && HUDMessage.Last.Contains("Остаток"),"stale native selection remained active");
             Console.WriteLine("GREEN native wolf after owner zero-HP report, real server packets, cancel/reopen, competing client, single grant/wear, deer stale version");
         }
 
@@ -471,9 +567,9 @@ namespace Carcass.ClientSide
             Check(!p.IsEnabled(),"panel remained after popup");
             Fixture("WILDLIFE_Stag");
             var grant=CommitNative();
-            p.OnCancel(); Tick(); OpenRabbit();
+            p.OnCancel(); Tick(); GroundMenu();
             Deliver(grant); Deliver(grant);
-            Check(opened==rabbitId && !p.IsEnabled() && GameManager.player.inventory.Count==1,"late grant disrupted bitmap UI or paid twice");
+            Check(opened==rabbitId && p.IsEnabled() && GameManager.player.inventory.Count==1,"late grant disrupted native UI or paid twice");
             Fixture("WILDLIFE_Stag");
             grant=CommitNative();
             ModMain.Client.m_HostEndPoint.ConnectionState=ConnectionState.Disconnected;
@@ -485,7 +581,7 @@ namespace Carcass.ClientSide
             ModMain.instance.OnUnregister.handler(); Enter("Lake");
             Check(!p.IsEnabled() && !ready && session==null,"mod unload retained native input");
             Install();
-            Console.WriteLine("GREEN native denial, movement, optional tool loss, popup, late/replayed grant over bitmap, disconnect and unload");
+            Console.WriteLine("GREEN native denial, movement, optional tool loss, popup, late/replayed grant over new panel, disconnect and unload");
         }
 
         internal static int NativeTests(string saves)
@@ -496,10 +592,10 @@ namespace Carcass.ClientSide
                 var testPanel=InterfaceManager.bodyPanel;
                 testPanel.failDuringOpen=true;
                 Views[focus].Interaction.PerformInteraction();
-                Check(!testPanel.IsEnabled() && native==null && opened==null && Sent.Count==0 && notice.Contains("Shift+G"),
-                    "partial native open left an orphan overlay or implicitly opened bitmap");
+                Check(!testPanel.IsEnabled() && native==null && opened==null && Sent.Count==0 && HUDMessage.Last.Contains("открыть") && !HUDMessage.Last.Contains("Shift"),
+                    "partial native open left an orphan overlay or offered a shortcut");
                 testPanel.failDuringOpen=false;
-                Tick(); OpenRabbit(); Tick(KeyCode.Backspace);
+                Tick(); GroundMenu(); Tick(KeyCode.Backspace);
                 var p=GroundMenu();
                 Tick(KeyCode.Return);
                 Check(!CanvasUI.m_ChatIsOpen,"native Return opened invisible chat");
@@ -523,14 +619,15 @@ namespace Carcass.ClientSide
                 p=GroundMenu(); p.localEffects=0; p.OnCancel(); Tick(KeyCode.Return);
                 Check(CanvasUI.m_ChatIsOpen && !p.IsEnabled(),"native cancel did not restore chat");
                 CanvasUI.m_ChatIsOpen=false;
-                Fixture("WILDLIFE_Stag"); OpenRabbit(); Tick(KeyCode.Backspace);
-                Check(!p.IsEnabled() && work==null && Sent.Count==0,"bitmap/native overlap");
-                Console.WriteLine("GREEN real callback routing, foreign overlay and inventory rebinding, native cancel/chat and explicit bitmap fallback");
+                Fixture("WILDLIFE_Stag"); GroundMenu(); Tick(KeyCode.Backspace);
+                Check(!p.IsEnabled() && work==null && Sent.Count==0,"unexpected work after close");
+                Console.WriteLine("GREEN real callback routing, foreign overlay and inventory rebinding, native cancel/chat and failed panel open");
                 NativeLifecycle();
                 Fixture("WILDLIFE_Stag");
                 RabbitClientWire(saves);
                 Fixture("WILDLIFE_Stag");
                 NativeWire(saves);
+                NativeExtraStock(saves);
                 return 0;
             } catch(Exception e) { Console.WriteLine("RED native ground panel — "+e); return 42; }
         }
